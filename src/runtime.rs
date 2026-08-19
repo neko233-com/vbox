@@ -32,6 +32,7 @@ impl ContainerSpec {
 pub struct Runtime<'a> {
     record: &'a ContainerRecord,
     command: Vec<String>,
+    capture_output: bool,
 }
 
 impl<'a> Runtime<'a> {
@@ -42,6 +43,7 @@ impl<'a> Runtime<'a> {
         Ok(Self {
             record,
             command: record.command.clone(),
+            capture_output: record.detach,
         })
     }
 
@@ -49,7 +51,11 @@ impl<'a> Runtime<'a> {
         if command.is_empty() {
             bail!("command cannot be empty");
         }
-        Ok(Self { record, command })
+        Ok(Self {
+            record,
+            command,
+            capture_output: false,
+        })
     }
 
     pub fn description() -> &'static str {
@@ -88,7 +94,7 @@ impl<'a> Runtime<'a> {
 
     pub fn run_foreground(&self) -> Result<ExitStatus> {
         let mut command = self.build_command()?;
-        if self.record.detach {
+        if self.capture_output {
             let log = OpenOptions::new()
                 .create(true)
                 .append(true)

@@ -44,6 +44,7 @@ pub struct ContainerRecord {
     pub name: String,
     pub image: String,
     pub image_digest: String,
+    #[serde(default)]
     pub image_os: String,
     pub rootfs: PathBuf,
     pub command: Vec<String>,
@@ -130,6 +131,9 @@ impl Store {
         let marker = image.image_dir.join("rootfs.ready");
         if marker.exists() {
             return Ok(rootfs);
+        }
+        if rootfs.exists() {
+            fs::remove_dir_all(&rootfs)?;
         }
         fs::create_dir_all(&rootfs)?;
         for layer in &image.layers {
@@ -291,6 +295,7 @@ fn is_zstd(path: &Path) -> Result<bool> {
 
 fn extract_tar<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
     let mut archive = Archive::new(reader);
+    let mut hard_links = Vec::new();
     for item in archive.entries()? {
         let mut entry = item?;
         let relative = entry.path()?.into_owned();
@@ -326,7 +331,62 @@ fn extract_tar<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
+        if entry.header().entry_type().is_hard_link() {
+            let link = entry
+                .link_name()?
+                .context("hard link entry has no target")?
+                .into_owned();
+            validate_relative(&link)?;
+            hard_links.push((
+                target,
+                relative
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .to_owned(),
+                link,
+            ));
+            continue;
+        }
         entry.unpack(&target)?;
+    }
+    resolve_hard_links(rootfs, hard_links)?;
+    Ok(())
+}
+
+fn resolve_hard_links(rootfs: &Path, mut pending: Vec<(PathBuf, PathBuf, PathBuf)>) -> Result<()> {
+    while !pending.is_empty() {
+        let mut unresolved = Vec::new();
+        let mut resolved = 0usize;
+        for (target, parent, link) in pending {
+            let candidates = [rootfs.join(&link), rootfs.join(&parent).join(&link)];
+            let Some(source) = candidates.iter().find(|path| path.exists()) else {
+                unresolved.push((target, parent, link));
+                continue;
+            };
+            if target.exists() {
+                if target.is_dir() {
+                    fs::remove_dir_all(&target)?;
+                } else {
+                    fs::remove_file(&target)?;
+                }
+            }
+            if fs::hard_link(source, &target).is_err() {
+                fs::copy(source, &target)
+                    .with_context(|| format!("copying hard link {}", source.display()))?;
+            }
+            resolved += 1;
+        }
+        if resolved == 0 {
+            let (target, _, link) = unresolved
+                .first()
+                .context("empty hard link resolution queue")?;
+            bail!(
+                "hard link target not found: {} -> {}",
+                target.display(),
+                link.display()
+            );
+        }
+        pending = unresolved;
     }
     Ok(())
 }

@@ -163,8 +163,8 @@ impl RegistryClient {
             size,
             image_dir,
         };
-        store.save_image(&record)?;
         store.prepare_rootfs(&record)?;
+        store.save_image(&record)?;
         Ok(record)
     }
 
