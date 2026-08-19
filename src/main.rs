@@ -42,6 +42,9 @@ enum Command {
         /// Require password login and issue one-month HS256 JWTs.
         #[arg(long)]
         auth: bool,
+        /// Allow plaintext HTTP on a non-loopback bind; use only behind a trusted network or TLS proxy.
+        #[arg(long, requires = "auth")]
+        insecure_http: bool,
         /// Management password; prefer VBOX_ADMIN_PASSWORD in shared shells.
         #[arg(long)]
         password: Option<String>,
@@ -153,6 +156,9 @@ enum ServerCommand {
         /// Require password login and issue one-month HS256 JWTs.
         #[arg(long)]
         auth: bool,
+        /// Allow plaintext HTTP on a non-loopback bind; use only behind a trusted network or TLS proxy.
+        #[arg(long, requires = "auth")]
+        insecure_http: bool,
         /// Management password; stored only in the child environment.
         #[arg(long)]
         password: Option<String>,
@@ -176,16 +182,18 @@ fn run() -> Result<()> {
         Command::Serve {
             bind,
             auth,
+            insecure_http,
             password,
             jwt_secret,
-        } => control::serve(store, &bind, auth, password, jwt_secret),
+        } => control::serve(store, &bind, auth, insecure_http, password, jwt_secret),
         Command::Server { command } => match command {
             ServerCommand::Start {
                 bind,
                 auth,
+                insecure_http,
                 password,
                 jwt_secret,
-            } => server_start(&store, &bind, auth, password, jwt_secret),
+            } => server_start(&store, &bind, auth, insecure_http, password, jwt_secret),
             ServerCommand::Stop => server_stop(&store),
             ServerCommand::Status => server_status(&store),
         },
@@ -243,11 +251,12 @@ fn server_start(
     store: &Store,
     bind: &str,
     auth: bool,
+    insecure_http: bool,
     password: Option<String>,
     jwt_secret: Option<String>,
 ) -> Result<()> {
     if let Some(pid) = read_server_pid(store)? {
-        if Runtime::pid_running(pid) {
+        if Runtime::pid_matches_current_executable(pid) {
             bail!("vbox server already running (pid {pid})");
         }
         let _ = fs::remove_file(server_pid_path(store));
@@ -269,6 +278,9 @@ fn server_start(
         .stderr(Stdio::from(log));
     if auth {
         command.arg("--auth");
+    }
+    if insecure_http {
+        command.arg("--insecure-http");
     }
     if let Some(password) = password {
         command.env("VBOX_ADMIN_PASSWORD", password);
@@ -294,9 +306,11 @@ fn server_stop(store: &Store) -> Result<()> {
         println!("vbox server is not running");
         return Ok(());
     };
-    if Runtime::pid_running(pid) {
+    if Runtime::pid_matches_current_executable(pid) {
         stop_server_pid(pid)?;
         println!("vbox server stopped (pid {pid})");
+    } else if Runtime::pid_running(pid) {
+        bail!("refusing to stop pid {pid}: pid file does not belong to vbox");
     } else {
         println!("vbox server was not running (stale pid {pid})");
     }
@@ -309,8 +323,10 @@ fn server_status(store: &Store) -> Result<()> {
         println!("vbox server: stopped");
         return Ok(());
     };
-    if Runtime::pid_running(pid) {
+    if Runtime::pid_matches_current_executable(pid) {
         println!("vbox server: running (pid {pid})");
+    } else if Runtime::pid_running(pid) {
+        println!("vbox server: unknown process at pid {pid}; refusing to manage it");
     } else {
         println!("vbox server: stopped (stale pid {pid})");
     }
@@ -459,6 +475,10 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
     let name = args
         .name
         .unwrap_or_else(|| format!("vbox-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+    validate_container_name(&name)?;
+    for item in &args.env {
+        validate_environment_item(item)?;
+    }
     if store.find_container(&name)?.is_some() {
         bail!("container name already exists: {name}");
     }
@@ -490,6 +510,7 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
         log_path,
         ports,
     );
+    record.log_path = store.container_log_path(&record.id);
     record.detach = args.detach;
     store.save_container(&record)?;
     if start {
@@ -528,13 +549,27 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
         record.proxy_pids = spawned.proxy_pids;
         record.status = "running".into();
         record.exit_code = None;
-        store.save_container(&record)?;
+        if let Err(error) = store.save_container(&record) {
+            if let Some(pid) = record.pid {
+                let _ = Runtime::stop_pid(pid);
+            }
+            Runtime::stop_pids(&record.proxy_pids);
+            return Err(error).context("persisting running container metadata");
+        }
         println!("{}", record.id);
         Ok(record)
     } else {
         record.status = "running".into();
         store.save_container(&record)?;
-        let status = Runtime::new(&record)?.run_foreground()?;
+        let status = match Runtime::new(&record)?.run_foreground() {
+            Ok(status) => status,
+            Err(error) => {
+                record.status = "exited".into();
+                record.pid = None;
+                let _ = store.save_container(&record);
+                return Err(error);
+            }
+        };
         record.status = "exited".into();
         record.pid = None;
         record.exit_code = status.code();
@@ -657,6 +692,36 @@ fn parse_port_mapping(value: &str) -> Result<PortMapping> {
         bail!("ports must be between 1 and 65535: {value}");
     }
     Ok(PortMapping { host, container })
+}
+
+fn validate_container_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 128 {
+        bail!("container name must be 1-128 characters: {name}");
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        bail!("container name contains unsupported characters: {name}");
+    }
+    if !name.as_bytes()[0].is_ascii_alphanumeric() {
+        bail!("container name must start with a letter or number: {name}");
+    }
+    Ok(())
+}
+
+fn validate_environment_item(item: &str) -> Result<()> {
+    let Some((key, _)) = item.split_once('=') else {
+        bail!("invalid environment variable (expected KEY=VALUE): {item}");
+    };
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        bail!("invalid environment variable name: {key}");
+    }
+    Ok(())
 }
 
 fn split_tag(reference: &str) -> (&str, &str) {

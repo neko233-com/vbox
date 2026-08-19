@@ -2,8 +2,8 @@ use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tar::Archive;
 
@@ -100,7 +100,9 @@ impl Store {
         if !path.exists() {
             return Ok(None);
         }
-        Ok(Some(read_json(&path)?))
+        let record: ImageRecord = read_json(&path)?;
+        self.validate_image_record(&record)?;
+        Ok(Some(record))
     }
 
     pub fn list_images(&self) -> Result<Vec<ImageRecord>> {
@@ -108,7 +110,9 @@ impl Store {
         for entry in fs::read_dir(&self.images_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|v| v.to_str()) == Some("json") {
-                images.push(read_json(&path)?);
+                let record: ImageRecord = read_json(&path)?;
+                self.validate_image_record(&record)?;
+                images.push(record);
             }
         }
         images.sort_by(|a, b| a.reference.cmp(&b.reference));
@@ -116,6 +120,7 @@ impl Store {
     }
 
     pub fn save_image(&self, record: &ImageRecord) -> Result<()> {
+        self.validate_image_record(record)?;
         write_json(
             &self
                 .images_dir
@@ -130,6 +135,7 @@ impl Store {
             .join(format!("{}.json", Self::image_key(reference)));
         if path.exists() {
             let record: ImageRecord = read_json(&path)?;
+            self.validate_image_record(&record)?;
             if record.image_dir.exists() {
                 fs::remove_dir_all(record.image_dir)?;
             }
@@ -139,6 +145,7 @@ impl Store {
     }
 
     pub fn prepare_rootfs(&self, image: &ImageRecord) -> Result<PathBuf> {
+        self.validate_image_record(image)?;
         let rootfs = image.image_dir.join("rootfs");
         let marker = image.image_dir.join("rootfs.ready");
         if marker.exists() {
@@ -156,11 +163,12 @@ impl Store {
         Ok(rootfs)
     }
 
-    pub fn container_log_path(&self, name: &str) -> PathBuf {
-        self.containers_dir.join(format!("{}.log", safe_name(name)))
+    pub fn container_log_path(&self, id: &str) -> PathBuf {
+        self.containers_dir.join(format!("{}.log", safe_name(id)))
     }
 
     pub fn save_container(&self, record: &ContainerRecord) -> Result<()> {
+        self.validate_container_record(record)?;
         write_json(
             &self.containers_dir.join(format!("{}.json", record.id)),
             record,
@@ -172,7 +180,9 @@ impl Store {
         for entry in fs::read_dir(&self.containers_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|v| v.to_str()) == Some("json") {
-                containers.push(read_json(&path)?);
+                let record: ContainerRecord = read_json(&path)?;
+                self.validate_container_record(&record)?;
+                containers.push(record);
             }
         }
         containers.sort_by_key(|b| std::cmp::Reverse(b.created_at));
@@ -189,12 +199,60 @@ impl Store {
     }
 
     pub fn remove_container(&self, record: &ContainerRecord) -> Result<()> {
+        self.validate_container_record(record)?;
         let path = self.containers_dir.join(format!("{}.json", record.id));
         if path.exists() {
             fs::remove_file(path)?;
         }
         if record.log_path.exists() {
             fs::remove_file(&record.log_path)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_image_record(&self, record: &ImageRecord) -> Result<()> {
+        let expected_dir = self.images_dir.join(Self::image_key(&record.reference));
+        if record.image_dir != expected_dir {
+            bail!("image metadata points outside the vbox image store");
+        }
+        for layer in &record.layers {
+            let expected_blob = expected_dir
+                .join("layers")
+                .join(safe_blob_name(&layer.digest));
+            if layer.blob != expected_blob {
+                bail!("image layer metadata points outside the vbox image store");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_container_record(&self, record: &ContainerRecord) -> Result<()> {
+        if record.id.len() != 32 || !record.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("invalid container id in metadata");
+        }
+        let expected_log = self.container_log_path(&record.id);
+        let legacy_log = self.container_log_path(&record.name);
+        if record.log_path != expected_log && record.log_path != legacy_log {
+            bail!("container log metadata points outside the vbox store");
+        }
+        let expected_image_dir = self.images_dir.join(Self::image_key(&record.image));
+        let expected_rootfs = expected_image_dir.join("rootfs");
+        let expected_wsl_rootfs =
+            PathBuf::from(format!("/var/lib/vbox/containers/{}/rootfs", record.id));
+        if record.rootfs != expected_rootfs
+            && !(cfg!(windows)
+                && record.image_os == "linux"
+                && record.rootfs == expected_wsl_rootfs)
+        {
+            bail!("container rootfs metadata points outside the vbox store");
+        }
+        for layer in &record.image_layers {
+            let expected_blob = expected_image_dir
+                .join("layers")
+                .join(safe_blob_name(&layer.digest));
+            if layer.blob != expected_blob {
+                bail!("container layer metadata points outside the vbox image store");
+            }
         }
         Ok(())
     }
@@ -266,9 +324,26 @@ fn safe_name(value: &str) -> String {
         .collect()
 }
 
+fn safe_blob_name(value: &str) -> String {
+    value.replace(':', "_")
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, serde_json::to_vec_pretty(value)?)?;
+    let temp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("state"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
     if path.exists() {
         fs::remove_file(path)?;
     }
@@ -368,6 +443,13 @@ fn extract_tar<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                 link,
             ));
             continue;
+        }
+        if entry.header().entry_type().is_symlink() {
+            let link = entry
+                .link_name()?
+                .context("symbolic link entry has no target")?
+                .into_owned();
+            validate_relative(&link)?;
         }
         entry.unpack(&target)?;
     }

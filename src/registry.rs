@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
+const MAX_JSON_RESPONSE: u64 = 16 * 1024 * 1024;
+const MAX_LAYER_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ImageReference {
@@ -78,6 +80,8 @@ impl RegistryClient {
             registry,
             client: Client::builder()
                 .user_agent(concat!("vbox/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(10 * 60))
                 .build()
                 .expect("valid reqwest client"),
         }
@@ -90,12 +94,13 @@ impl RegistryClient {
             reference.repository,
             reference.reference
         );
-        let manifest_bytes = self
-            .request(&manifest_url, Some(MANIFEST_ACCEPT))?
-            .bytes()
-            .context("reading image manifest")?;
-        let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
-        let (manifest, manifest_digest) = self.resolve_manifest(&manifest, &manifest_url)?;
+        let manifest_bytes = read_limited(
+            self.request(&manifest_url, Some(MANIFEST_ACCEPT))?,
+            MAX_JSON_RESPONSE,
+        )
+        .context("reading image manifest")?;
+        let (manifest, manifest_digest) =
+            self.resolve_manifest(&manifest_bytes, &manifest_url, &reference.reference)?;
         let config_digest = manifest
             .get("config")
             .and_then(|v| v.get("digest"))
@@ -107,7 +112,8 @@ impl RegistryClient {
             self.base_url_for(&reference.repository),
             config_digest
         );
-        let config_bytes = self.request(&config_url, None)?.bytes()?;
+        let config_bytes = read_limited(self.request(&config_url, None)?, MAX_JSON_RESPONSE)?;
+        verify_digest(&config_bytes, &config_digest)?;
         let config: ImageConfig =
             serde_json::from_slice(&config_bytes).context("parsing image config")?;
 
@@ -134,12 +140,15 @@ impl RegistryClient {
                 .to_owned();
             let size = item.get("size").and_then(Value::as_u64).unwrap_or_default();
             let blob = image_dir.join("layers").join(blob_name(&digest));
-            if !blob.exists() {
+            if !blob.exists() || !verify_file_digest(&blob, &digest)? {
+                if blob.exists() {
+                    fs::remove_file(&blob)?;
+                }
                 let url = format!(
                     "{}/blobs/{digest}",
                     self.base_url_for(&reference.repository)
                 );
-                self.download_blob(&url, &blob, &digest)?;
+                self.download_blob(&url, &blob, &digest, size)?;
             }
             layers.push(LayerRecord {
                 digest,
@@ -170,14 +179,30 @@ impl RegistryClient {
         Ok(record)
     }
 
-    fn resolve_manifest(&self, manifest: &Value, manifest_url: &str) -> Result<(Value, String)> {
+    fn resolve_manifest(
+        &self,
+        manifest_bytes: &[u8],
+        manifest_url: &str,
+        requested_reference: &str,
+    ) -> Result<(Value, String)> {
+        let manifest: Value = serde_json::from_slice(manifest_bytes)?;
+        if requested_reference.starts_with("sha256:") {
+            verify_digest(manifest_bytes, requested_reference)?;
+        }
         let Some(entries) = manifest.get("manifests").and_then(Value::as_array) else {
-            let digest = digest_json(manifest);
+            let digest = digest_bytes(manifest_bytes);
+            if requested_reference.starts_with("sha256:") && requested_reference != digest {
+                bail!("manifest digest mismatch: expected {requested_reference}, got {digest}");
+            }
             return Ok((manifest.clone(), digest));
         };
-        let host_os = match std::env::consts::OS {
-            "macos" => "darwin",
-            value => value,
+        let host_os = if cfg!(windows) {
+            "linux"
+        } else {
+            match std::env::consts::OS {
+                "macos" => "darwin",
+                value => value,
+            }
         };
         let host_arch = match std::env::consts::ARCH {
             "x86_64" => "amd64",
@@ -198,8 +223,7 @@ impl RegistryClient {
                         .and_then(Value::as_str)
                         == Some(host_arch)
             })
-            .or_else(|| entries.first())
-            .context("manifest list has no entries")?;
+            .context("manifest list has no compatible host platform")?;
         let digest = selected
             .get("digest")
             .and_then(Value::as_str)
@@ -209,20 +233,42 @@ impl RegistryClient {
             .map(|v| v.0)
             .unwrap_or(manifest_url);
         let url = format!("{base}/manifests/{digest}");
-        let bytes = self.request(&url, Some(MANIFEST_ACCEPT))?.bytes()?;
+        let bytes = read_limited(
+            self.request(&url, Some(MANIFEST_ACCEPT))?,
+            MAX_JSON_RESPONSE,
+        )?;
+        verify_digest(&bytes, digest)?;
         Ok((serde_json::from_slice(&bytes)?, digest.to_owned()))
     }
 
-    fn download_blob(&self, url: &str, path: &PathBuf, expected: &str) -> Result<()> {
+    fn download_blob(
+        &self,
+        url: &str,
+        path: &PathBuf,
+        expected: &str,
+        expected_size: u64,
+    ) -> Result<()> {
         let temp = path.with_extension("download");
         let mut response = self.request(url, None)?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_LAYER_BYTES)
+        {
+            bail!("layer is too large to download: {expected}");
+        }
         let mut file = File::create(&temp)?;
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 128 * 1024];
+        let mut total = 0_u64;
         loop {
             let count = response.read(&mut buffer)?;
             if count == 0 {
                 break;
+            }
+            total = total.saturating_add(count as u64);
+            if total > MAX_LAYER_BYTES {
+                let _ = fs::remove_file(&temp);
+                bail!("layer is too large to download: {expected}");
             }
             hasher.update(&buffer[..count]);
             file.write_all(&buffer[..count])?;
@@ -232,6 +278,10 @@ impl RegistryClient {
         if actual != expected {
             let _ = fs::remove_file(&temp);
             bail!("blob digest mismatch: expected {expected}, got {actual}");
+        }
+        if expected_size != 0 && total != expected_size {
+            let _ = fs::remove_file(&temp);
+            bail!("blob size mismatch: expected {expected_size}, got {total}");
         }
         fs::rename(temp, path)?;
         Ok(())
@@ -306,13 +356,15 @@ impl RegistryClient {
         if let Some(scope) = scope {
             query.push(("scope", scope));
         }
-        let response: TokenResponse = self
+        let response = self
             .client
             .get(realm)
             .query(&query)
             .send()?
             .error_for_status()?
-            .json()?;
+            .bytes()?;
+        let response: TokenResponse =
+            serde_json::from_slice(&response).context("parsing registry token response")?;
         response
             .token
             .or(response.access_token)
@@ -366,10 +418,32 @@ fn blob_name(digest: &str) -> String {
     digest.replace(':', "_")
 }
 
-fn digest_json(value: &Value) -> String {
+fn digest_bytes(value: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(serde_json::to_vec(value).unwrap_or_default());
+    hasher.update(value);
     format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+fn verify_digest(bytes: &[u8], expected: &str) -> Result<()> {
+    let actual = digest_bytes(bytes);
+    if actual != expected {
+        bail!("digest mismatch: expected {expected}, got {actual}");
+    }
+    Ok(())
+}
+
+fn verify_file_digest(path: &PathBuf, expected: &str) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())) == expected)
 }
 
 fn truncate(value: &str) -> String {
@@ -379,6 +453,30 @@ fn truncate(value: &str) -> String {
     } else {
         value.into()
     }
+}
+
+fn read_limited(mut response: Response, limit: u64) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit)
+    {
+        bail!("registry response exceeds the {limit} byte limit");
+    }
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 128 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let count = response.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total = total.saturating_add(count as u64);
+        if total > limit {
+            bail!("registry response exceeds the {limit} byte limit");
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

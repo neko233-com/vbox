@@ -2,6 +2,8 @@ use crate::store::{ContainerRecord, ImageRecord};
 use anyhow::{bail, Context, Result};
 #[cfg(windows)]
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -158,9 +160,12 @@ impl<'a> Runtime<'a> {
             Ok(mut child) => {
                 if let Some(script) = stdin_script {
                     if let Some(mut stdin) = child.stdin.take() {
-                        stdin
-                            .write_all(script.as_bytes())
-                            .context("writing WSL2 container launcher")?;
+                        if let Err(error) = stdin.write_all(script.as_bytes()) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            Self::stop_pids(&proxy_pids);
+                            return Err(error).context("writing WSL2 container launcher");
+                        }
                     }
                 }
                 Ok(SpawnedProcess { child, proxy_pids })
@@ -200,7 +205,11 @@ impl<'a> Runtime<'a> {
             .and_then(|mut child| {
                 if let Some(script) = stdin_script {
                     if let Some(mut stdin) = child.stdin.take() {
-                        stdin.write_all(script.as_bytes())?;
+                        if let Err(error) = stdin.write_all(script.as_bytes()) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(error);
+                        }
                     }
                 }
                 child.wait()
@@ -215,11 +224,14 @@ impl<'a> Runtime<'a> {
     pub fn stop_pid(pid: u32) -> Result<()> {
         #[cfg(windows)]
         {
-            let status = Command::new("taskkill")
+            if !Self::pid_running(pid) {
+                return Ok(());
+            }
+            let output = Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .status()
+                .output()
                 .context("running taskkill")?;
-            if !status.success() {
+            if !output.status.success() && Self::pid_running(pid) {
                 bail!("taskkill failed for pid {pid}");
             }
         }
@@ -288,6 +300,64 @@ impl<'a> Runtime<'a> {
                 .status()
                 .map(|value| value.success())
                 .unwrap_or(false);
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+
+    pub fn pid_matches_current_executable(pid: u32) -> bool {
+        let Ok(expected) = std::env::current_exe() else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            let Some(expected_name) = expected.file_name().and_then(|value| value.to_str()) else {
+                return false;
+            };
+            let output = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .output();
+            return output
+                .map(|value| {
+                    String::from_utf8_lossy(&value.stdout).lines().any(|line| {
+                        let fields: Vec<_> = line
+                            .split(',')
+                            .map(|field| field.trim_matches('"'))
+                            .collect();
+                        fields.len() >= 2
+                            && fields[0].eq_ignore_ascii_case(expected_name)
+                            && fields[1].parse::<u32>().ok() == Some(pid)
+                    })
+                })
+                .unwrap_or(false);
+        }
+        #[cfg(unix)]
+        {
+            let expected = fs::canonicalize(expected).ok();
+            let actual = fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .and_then(|path| fs::canonicalize(path).ok());
+            if expected.is_some() && expected == actual {
+                return true;
+            }
+            let expected_name = expected
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|value| value.to_str());
+            let output = Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "comm="])
+                .output();
+            return expected_name.is_some_and(|name| {
+                output
+                    .map(|value| {
+                        String::from_utf8_lossy(&value.stdout)
+                            .trim()
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .is_some_and(|actual| actual == name)
+                    })
+                    .unwrap_or(false)
+            });
         }
         #[allow(unreachable_code)]
         false
@@ -362,7 +432,7 @@ impl<'a> Runtime<'a> {
             #[cfg(not(windows))]
             let connect = format!("127.0.0.1:{}", mapping.container);
             let executable = std::env::current_exe().context("locating vbox for port proxy")?;
-            let mut child = Command::new(executable)
+            let child = Command::new(executable)
                 .args([
                     "__proxy",
                     "--listen",
@@ -373,13 +443,19 @@ impl<'a> Runtime<'a> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| {
-                    format!(
-                        "starting port proxy for {}:{}",
-                        mapping.host, mapping.container
-                    )
-                })?;
+                .spawn();
+            let mut child = match child {
+                Ok(child) => child,
+                Err(error) => {
+                    Self::stop_pids(&pids);
+                    return Err(error).with_context(|| {
+                        format!(
+                            "starting port proxy for {}:{}",
+                            mapping.host, mapping.container
+                        )
+                    });
+                }
+            };
             pids.push(child.id());
             // Keep proxy child detached from Rust ownership; PID persisted in container metadata.
             let _ = child.try_wait();
@@ -556,22 +632,54 @@ fn wsl_distro() -> Result<String> {
 #[cfg(windows)]
 fn install_managed_wsl_distro() -> Result<()> {
     const DISTRO: &str = "vbox-runtime";
-    const ARCHIVE: &str = "alpine-minirootfs-3.24.1-x86_64.tar.gz";
+    const ALPINE_RELEASE: &str = "v3.24";
+    let archive = match std::env::consts::ARCH {
+        "x86_64" => "alpine-minirootfs-3.24.1-x86_64.tar.gz",
+        "aarch64" => "alpine-minirootfs-3.24.1-aarch64.tar.gz",
+        architecture => {
+            bail!("managed WSL2 runtime does not support Windows architecture {architecture}")
+        }
+    };
     let base = dirs::data_local_dir()
         .context("cannot resolve Windows local application data directory")?
         .join("vbox")
         .join("runtime");
     std::fs::create_dir_all(&base)?;
-    let archive_path = base.join(ARCHIVE);
-    let url =
-        format!("https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/{ARCHIVE}");
+    let archive_path = base.join(archive);
+    let url = format!(
+        "https://dl-cdn.alpinelinux.org/alpine/{ALPINE_RELEASE}/releases/{}/{}",
+        if std::env::consts::ARCH == "aarch64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        },
+        archive
+    );
     if !archive_path.exists() {
-        let response = reqwest::blocking::get(&url)
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(10 * 60))
+            .user_agent(concat!("vbox/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let response = client
+            .get(&url)
+            .send()
             .context("downloading managed Linux runtime")?
             .error_for_status()?;
-        std::fs::write(&archive_path, response.bytes()?)?;
+        let temp = archive_path.with_extension("download");
+        std::fs::write(&temp, response.bytes()?)?;
+        if archive_path.exists() {
+            std::fs::remove_file(&archive_path)?;
+        }
+        std::fs::rename(temp, &archive_path)?;
     }
-    let expected = reqwest::blocking::get(format!("{url}.sha256"))?
+    let expected = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent(concat!("vbox/", env!("CARGO_PKG_VERSION")))
+        .build()?
+        .get(format!("{url}.sha256"))
+        .send()?
         .error_for_status()?
         .text()?;
     let expected = expected
@@ -582,7 +690,7 @@ fn install_managed_wsl_distro() -> Result<()> {
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
     let actual = hex::encode(hasher.finalize());
-    if actual != expected {
+    if !actual.eq_ignore_ascii_case(expected) {
         bail!(
             "managed Linux runtime checksum mismatch; delete {} and retry",
             archive_path.display()

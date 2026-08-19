@@ -311,7 +311,7 @@
   <div id="toast" class="toast" role="status"></div>
 
   <script>
-    const state = { view: 'containers', containers: [], images: [], doctor: null, token: sessionStorage.getItem('vbox.jwt') || '' };
+    const state = { view: 'containers', containers: [], images: [], doctor: null, token: localStorage.getItem('vbox.jwt') || '' };
     const $ = (selector) => document.querySelector(selector);
     const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
     const icon = (name) => `<svg class="icon"><use href="#i-${name}"></use></svg>`;
@@ -336,7 +336,7 @@
       const text = await response.text();
       let body = text;
       try { body = text ? JSON.parse(text) : null; } catch (_) { /* plain text logs */ }
-      if (response.status === 401 && path !== '/api/v1/auth/login') { openModal('loginModal'); throw new Error('需要登录'); }
+      if (response.status === 401 && path !== '/api/v1/auth/login') { state.token = ''; localStorage.removeItem('vbox.jwt'); openModal('loginModal'); throw new Error('需要登录'); }
       if (!response.ok) throw new Error(body?.error || body?.stderr || body || `HTTP ${response.status}`);
       return body;
     }
@@ -400,7 +400,7 @@
     $('#newContainer').addEventListener('click', () => openModal('runModal'));
     document.querySelectorAll('[data-close]').forEach((item) => item.addEventListener('click', () => closeModal(item.dataset.close)));
     $('#runForm').addEventListener('submit', async (event) => { event.preventDefault(); const body = { image: $('#runImage').value.trim(), detach: true, publish: shellWords($('#runPorts').value.replaceAll(',', ' ')) }; const name = $('#runName').value.trim(); const command = shellWords($('#runCommand').value); if (name) body.name = name; if (command.length) body.command = command; try { const result = await api('/api/v1/containers/run', { method: 'POST', body: JSON.stringify(body) }); if (!result.ok) throw new Error(result.stderr || 'container failed'); closeModal('runModal'); showToast('Container started'); await refresh(); } catch (error) { showToast(error.message, true); } });
-    $('#loginForm').addEventListener('submit', async (event) => { event.preventDefault(); try { const result = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ password: $('#loginPassword').value }) }); if (result.access_token) { state.token = result.access_token; sessionStorage.setItem('vbox.jwt', state.token); closeModal('loginModal'); $('#loginPassword').value = ''; showToast('Signed in'); await refresh(); } } catch (error) { showToast(error.message, true); } });
+    $('#loginForm').addEventListener('submit', async (event) => { event.preventDefault(); try { const result = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ password: $('#loginPassword').value }) }); if (result.access_token) { state.token = result.access_token; localStorage.setItem('vbox.jwt', state.token); closeModal('loginModal'); $('#loginPassword').value = ''; showToast('Signed in'); await refresh(); } } catch (error) { showToast(error.message, true); } });
     $('#logContainer').addEventListener('change', (event) => loadLogs(event.target.value)); $('#refreshLogs').addEventListener('click', () => loadLogs($('#logContainer').value));
     document.addEventListener('click', async (event) => { const button = event.target.closest('[data-action]'); if (!button) return; const action = button.dataset.action; const name = button.dataset.name; try { if (action === 'logs') { showPage('logs'); $('#logContainer').value = name; await loadLogs(name); return; } if (action === 'more') { showToast(`Inspect: ${name}`); return; } if (action === 'rmi') { const result = await api('/api/v1/images/rm', { method: 'POST', body: JSON.stringify({ image: button.dataset.image }) }); if (!result.ok) throw new Error(result.stderr || 'remove failed'); } else { const result = await api(`/api/v1/containers/${encodeURIComponent(name)}/${action}`, { method: 'POST' }); if (!result.ok) throw new Error(result.stderr || `${action} failed`); } await refresh(); showToast(action === 'rm' || action === 'rmi' ? 'Removed' : `Container ${action}ed`); } catch (error) { showToast(error.message, true); } });
     document.addEventListener('keydown', (event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); $('#globalSearch').focus(); } if (event.key === 'Escape') { closeModal('runModal'); closeModal('loginModal'); } });
