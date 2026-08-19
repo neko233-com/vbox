@@ -1,3 +1,4 @@
+mod control;
 mod registry;
 mod runtime;
 mod store;
@@ -6,7 +7,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use registry::{ImageReference, RegistryClient};
 use runtime::{ContainerSpec, Runtime};
-use store::{ContainerRecord, ImageRecord, Store};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::time::Duration;
+use store::{ContainerRecord, ImageRecord, PortMapping, Store};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -23,6 +28,37 @@ struct Cli {
 enum Command {
     /// Print client and storage information.
     Info,
+    /// Print an agent-friendly diagnostic report.
+    Doctor {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the local HTTP management UI and agent API.
+    Serve {
+        /// Bind address. Loopback is the safe default.
+        #[arg(long, default_value = "127.0.0.1:8765")]
+        bind: String,
+        /// Require password login and issue one-month HS256 JWTs.
+        #[arg(long)]
+        auth: bool,
+        /// Management password; prefer VBOX_ADMIN_PASSWORD in shared shells.
+        #[arg(long)]
+        password: Option<String>,
+        /// JWT signing secret; defaults to a derivation from the password.
+        #[arg(long)]
+        jwt_secret: Option<String>,
+    },
+    /// Start, stop, or inspect the background browser management server.
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
+    },
+    /// First-class AI/agent command surface.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
     /// Pull an image from any Docker Registry v2 / OCI registry.
     Pull { image: String },
     /// List local images.
@@ -58,6 +94,14 @@ enum Command {
         #[arg(short, long)]
         force: bool,
     },
+    /// Internal TCP port proxy used by the Windows WSL2 backend.
+    #[command(name = "__proxy", hide = true)]
+    Proxy {
+        #[arg(long)]
+        listen: String,
+        #[arg(long)]
+        connect: String,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -71,6 +115,9 @@ struct ContainerArgs {
     /// Set environment variable (KEY=VALUE).
     #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
     env: Vec<String>,
+    /// Publish host port to container port (HOST:CONTAINER).
+    #[arg(short = 'p', long = "publish", value_name = "HOST:CONTAINER")]
+    publish: Vec<String>,
     /// Override image entrypoint.
     #[arg(long)]
     entrypoint: Option<String>,
@@ -88,12 +135,70 @@ fn main() {
     }
 }
 
+#[derive(Subcommand, Debug)]
+enum AgentCommand {
+    /// Print the machine-readable agent tool schema.
+    Schema,
+    /// Print the machine-readable diagnostic report.
+    Doctor,
+}
+
+#[derive(Subcommand, Debug)]
+enum ServerCommand {
+    /// Start the browser management server in the background.
+    Start {
+        /// Bind address. Loopback is the safe default.
+        #[arg(long, default_value = "127.0.0.1:8765")]
+        bind: String,
+        /// Require password login and issue one-month HS256 JWTs.
+        #[arg(long)]
+        auth: bool,
+        /// Management password; stored only in the child environment.
+        #[arg(long)]
+        password: Option<String>,
+        /// JWT signing secret; stored only in the child environment.
+        #[arg(long)]
+        jwt_secret: Option<String>,
+    },
+    /// Stop the background browser management server.
+    Stop,
+    /// Show background server status.
+    Status,
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let store = Store::open()?;
 
     match cli.command {
         Command::Info => info(&store),
+        Command::Doctor { json } => doctor(&store, json),
+        Command::Serve {
+            bind,
+            auth,
+            password,
+            jwt_secret,
+        } => control::serve(store, &bind, auth, password, jwt_secret),
+        Command::Server { command } => match command {
+            ServerCommand::Start {
+                bind,
+                auth,
+                password,
+                jwt_secret,
+            } => server_start(&store, &bind, auth, password, jwt_secret),
+            ServerCommand::Stop => server_stop(&store),
+            ServerCommand::Status => server_status(&store),
+        },
+        Command::Agent { command } => match command {
+            AgentCommand::Schema => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&control::agent_schema())?
+                );
+                Ok(())
+            }
+            AgentCommand::Doctor => doctor(&store, true),
+        },
         Command::Pull { image } => pull(&store, &image),
         Command::Images => list_images(&store),
         Command::Rmi { image } => remove_image(&store, &image),
@@ -108,7 +213,135 @@ fn run() -> Result<()> {
         Command::Exec { name, command } => exec_container(&store, &name, command),
         Command::Logs { name } => logs(&store, &name),
         Command::Rm { name, force } => remove_container(&store, &name, force),
+        Command::Proxy { listen, connect } => runtime::run_proxy(&listen, &connect),
     }
+}
+
+fn server_pid_path(store: &Store) -> std::path::PathBuf {
+    store.root().join("server.pid")
+}
+
+fn server_log_path(store: &Store) -> std::path::PathBuf {
+    store.root().join("server.log")
+}
+
+fn read_server_pid(store: &Store) -> Result<Option<u32>> {
+    let path = server_pid_path(store);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut content = String::new();
+    fs::File::open(&path)?.read_to_string(&mut content)?;
+    let pid = content
+        .trim()
+        .parse::<u32>()
+        .with_context(|| format!("invalid server pid file: {}", path.display()))?;
+    Ok(Some(pid))
+}
+
+fn server_start(
+    store: &Store,
+    bind: &str,
+    auth: bool,
+    password: Option<String>,
+    jwt_secret: Option<String>,
+) -> Result<()> {
+    if let Some(pid) = read_server_pid(store)? {
+        if Runtime::pid_running(pid) {
+            bail!("vbox server already running (pid {pid})");
+        }
+        let _ = fs::remove_file(server_pid_path(store));
+    }
+
+    let executable = std::env::current_exe().context("locating vbox executable")?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(server_log_path(store))?;
+    let log_copy = log.try_clone()?;
+    let mut command = ProcessCommand::new(executable);
+    command
+        .arg("serve")
+        .arg("--bind")
+        .arg(bind)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_copy))
+        .stderr(Stdio::from(log));
+    if auth {
+        command.arg("--auth");
+    }
+    if let Some(password) = password {
+        command.env("VBOX_ADMIN_PASSWORD", password);
+    }
+    if let Some(jwt_secret) = jwt_secret {
+        command.env("VBOX_JWT_SECRET", jwt_secret);
+    }
+
+    let mut child = command.spawn().context("starting vbox management server")?;
+    let pid = child.id();
+    fs::write(server_pid_path(store), pid.to_string())?;
+    std::thread::sleep(Duration::from_millis(150));
+    if let Some(status) = child.try_wait()? {
+        let _ = fs::remove_file(server_pid_path(store));
+        bail!("vbox server exited immediately with status {status}");
+    }
+    println!("vbox server started: http://{bind}/ (pid {pid})");
+    Ok(())
+}
+
+fn server_stop(store: &Store) -> Result<()> {
+    let Some(pid) = read_server_pid(store)? else {
+        println!("vbox server is not running");
+        return Ok(());
+    };
+    if Runtime::pid_running(pid) {
+        stop_server_pid(pid)?;
+        println!("vbox server stopped (pid {pid})");
+    } else {
+        println!("vbox server was not running (stale pid {pid})");
+    }
+    let _ = fs::remove_file(server_pid_path(store));
+    Ok(())
+}
+
+fn server_status(store: &Store) -> Result<()> {
+    let Some(pid) = read_server_pid(store)? else {
+        println!("vbox server: stopped");
+        return Ok(());
+    };
+    if Runtime::pid_running(pid) {
+        println!("vbox server: running (pid {pid})");
+    } else {
+        println!("vbox server: stopped (stale pid {pid})");
+    }
+    Ok(())
+}
+
+fn stop_server_pid(pid: u32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let output = ProcessCommand::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output()
+            .context("stopping vbox management server")?;
+        if !output.status.success() && Runtime::pid_running(pid) {
+            bail!(
+                "taskkill failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        let status = ProcessCommand::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .context("stopping vbox management server")?;
+        if !status.success() && Runtime::pid_running(pid) {
+            bail!("kill failed for vbox management server pid {pid}");
+        }
+    }
+    Ok(())
 }
 
 fn info(store: &Store) -> Result<()> {
@@ -117,6 +350,53 @@ fn info(store: &Store) -> Result<()> {
     println!("Arch: {}", std::env::consts::ARCH);
     println!("Data root: {}", store.root().display());
     println!("Runtime: {}", Runtime::description());
+    Ok(())
+}
+
+fn doctor(store: &Store, json: bool) -> Result<()> {
+    let images = store.list_images()?;
+    let containers = store.list_containers()?;
+    let report = serde_json::json!({
+        "client": {
+            "name": "vbox",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "host": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+        "data_root": store.root(),
+        "runtime": runtime::Runtime::diagnostics(),
+        "counts": {
+            "images": images.len(),
+            "containers": containers.len(),
+            "running": containers.iter().filter(|item| item.status == "running").count(),
+        },
+        "agent": {
+            "logs_command": "vbox logs <container>",
+            "metadata_command": "vbox inspect <container-or-image>",
+            "json_command": "vbox doctor --json",
+        },
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("vbox doctor");
+        println!("Version: {}", env!("CARGO_PKG_VERSION"));
+        println!("Host: {}/{}", std::env::consts::OS, std::env::consts::ARCH);
+        println!("Data root: {}", store.root().display());
+        println!("Runtime: {}", Runtime::description());
+        println!("Images: {}", images.len());
+        println!(
+            "Containers: {} ({} running)",
+            containers.len(),
+            containers
+                .iter()
+                .filter(|item| item.status == "running")
+                .count()
+        );
+        println!("Agent JSON: vbox doctor --json");
+    }
     Ok(())
 }
 
@@ -184,7 +464,16 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
     }
 
     let command = ContainerSpec::resolve_command(&image, args.entrypoint, args.command)?;
-    let rootfs = store.prepare_rootfs(&image)?;
+    let rootfs = if cfg!(windows) && image.os == "linux" {
+        image.image_dir.join("rootfs")
+    } else {
+        store.prepare_rootfs(&image)?
+    };
+    let ports = args
+        .publish
+        .iter()
+        .map(|value| parse_port_mapping(value))
+        .collect::<Result<Vec<_>>>()?;
     let log_path = store.container_log_path(&name);
     let mut env = image.env.clone();
     env.extend(args.env);
@@ -193,11 +482,13 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
         image.reference.clone(),
         image.digest.clone(),
         image.os.clone(),
+        image.layers.clone(),
         rootfs,
         command,
         env,
         image.workdir.clone(),
         log_path,
+        ports,
     );
     record.detach = args.detach;
     store.save_container(&record)?;
@@ -232,8 +523,9 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
     }
 
     if record.detach {
-        let child = Runtime::new(&record)?.spawn_detached()?;
-        record.pid = Some(child.id());
+        let spawned = Runtime::new(&record)?.spawn_detached()?;
+        record.pid = Some(spawned.child.id());
+        record.proxy_pids = spawned.proxy_pids;
         record.status = "running".into();
         record.exit_code = None;
         store.save_container(&record)?;
@@ -261,8 +553,10 @@ fn list_containers(store: &Store, all: bool) -> Result<()> {
             && record.pid.is_some()
             && !Runtime::pid_running(record.pid.unwrap())
         {
+            Runtime::stop_record(&record)?;
             record.status = "exited".into();
             record.pid = None;
+            record.proxy_pids.clear();
             store.save_container(&record)?;
         }
         if all || record.status == "running" {
@@ -314,12 +608,10 @@ fn stop_container(store: &Store, name: &str) -> Result<()> {
     let mut record = store
         .find_container(name)?
         .with_context(|| format!("container not found: {name}"))?;
-    let pid = record
-        .pid
-        .with_context(|| "container has no running process")?;
-    Runtime::stop_pid(pid)?;
+    Runtime::stop_record(&record)?;
     record.status = "exited".into();
     record.pid = None;
+    record.proxy_pids.clear();
     store.save_container(&record)?;
     println!("Stopped {}", record.name);
     Ok(())
@@ -343,11 +635,28 @@ fn remove_container(store: &Store, name: &str, force: bool) -> Result<()> {
         bail!("container is running; pass --force or run `vbox stop {name}`");
     }
     if record.status == "running" {
-        Runtime::stop_pid(record.pid.context("running container has no pid")?)?;
+        Runtime::stop_record(&record)?;
     }
+    Runtime::remove_record_storage(&record);
     store.remove_container(&record)?;
     println!("Removed {}", record.name);
     Ok(())
+}
+
+fn parse_port_mapping(value: &str) -> Result<PortMapping> {
+    let (host, container) = value
+        .rsplit_once(':')
+        .with_context(|| format!("invalid port mapping {value}; expected HOST:CONTAINER"))?;
+    let host = host
+        .parse::<u16>()
+        .with_context(|| format!("invalid host port in {value}"))?;
+    let container = container
+        .parse::<u16>()
+        .with_context(|| format!("invalid container port in {value}"))?;
+    if host == 0 || container == 0 {
+        bail!("ports must be between 1 and 65535: {value}");
+    }
+    Ok(PortMapping { host, container })
 }
 
 fn split_tag(reference: &str) -> (&str, &str) {

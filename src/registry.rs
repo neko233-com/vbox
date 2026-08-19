@@ -163,7 +163,9 @@ impl RegistryClient {
             size,
             image_dir,
         };
-        store.prepare_rootfs(&record)?;
+        if !(cfg!(windows) && record.os == "linux") {
+            store.prepare_rootfs(&record)?;
+        }
         store.save_image(&record)?;
         Ok(record)
     }

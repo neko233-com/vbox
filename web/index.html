@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>vbox · 本地容器</title>
+  <style>
+    :root {
+      --blue: #1764e8;
+      --blue-dark: #1055cc;
+      --blue-soft: #e8f0ff;
+      --ink: #111827;
+      --muted: #6b7280;
+      --line: #e5e7eb;
+      --surface: #ffffff;
+      --canvas: #fbfcfe;
+      --green: #159447;
+      --red: #d9363e;
+      --shadow: 0 8px 24px rgba(29, 54, 94, .10);
+      font-family: "Segoe UI", Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      color: var(--ink);
+      background: var(--canvas);
+      font-size: 14px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 720px; background: var(--canvas); }
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid rgba(23, 100, 232, .25); outline-offset: 1px; }
+    .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; flex: 0 0 auto; }
+    .icon-fill { fill: currentColor; stroke: none; }
+
+    .app-shell { min-height: 100vh; display: grid; grid-template-rows: 56px 1fr 32px; }
+    .topbar { background: linear-gradient(110deg, var(--blue-dark), var(--blue)); color: #fff; display: flex; align-items: center; padding: 0 22px 0 24px; gap: 24px; }
+    .brand { display: flex; align-items: center; gap: 7px; min-width: 245px; font-size: 20px; letter-spacing: -.5px; }
+    .brand-mark { width: 25px; height: 25px; display: grid; place-items: center; }
+    .brand-mark .icon { width: 24px; height: 24px; stroke-width: 1.8; }
+    .personal { background: #0e4bb7; border: 1px solid rgba(255,255,255,.35); border-radius: 9px; padding: 3px 7px; font-size: 9px; font-weight: 700; letter-spacing: .3px; margin-left: 4px; }
+    .top-search { height: 36px; width: min(430px, 42vw); margin: 0 auto; display: flex; align-items: center; gap: 9px; padding: 0 9px; border: 1px solid rgba(255,255,255,.24); border-radius: 7px; background: rgba(255,255,255,.10); color: rgba(255,255,255,.82); }
+    .top-search input { width: 100%; border: 0; outline: 0; color: #fff; background: transparent; }
+    .top-search input::placeholder { color: rgba(255,255,255,.86); }
+    kbd { border: 1px solid rgba(255,255,255,.72); border-radius: 4px; padding: 2px 7px; color: #fff; white-space: nowrap; font-size: 11px; }
+    .top-actions { display: flex; align-items: center; gap: 17px; }
+    .top-action { position: relative; display: grid; place-items: center; color: #fff; border: 0; background: transparent; padding: 4px; opacity: .94; }
+    .top-action:hover { opacity: 1; }
+    .notification { position: absolute; top: -5px; right: -7px; min-width: 18px; height: 18px; display: grid; place-items: center; border-radius: 10px; background: #d92c3a; font-size: 10px; }
+    .avatar { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; background: #0d54c9; font-size: 16px; }
+
+    .workspace { min-height: 0; display: grid; grid-template-columns: 240px minmax(0, 1fr); }
+    .sidebar { min-height: 0; position: relative; display: flex; flex-direction: column; background: var(--surface); border-right: 1px solid var(--line); padding: 20px 0 14px; }
+    .profile { display: flex; align-items: center; gap: 13px; padding: 0 24px 14px; color: var(--ink); }
+    .profile-avatar { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: #334155; color: #fff; font-size: 11px; }
+    .profile small { display: block; color: var(--muted); margin-top: 2px; font-size: 11px; }
+    .nav { padding: 0 8px; }
+    .nav-group { margin: 10px 0 18px; }
+    .nav-label { padding: 0 15px 6px; color: #9ca3af; text-transform: uppercase; font-size: 10px; font-weight: 700; letter-spacing: .8px; }
+    .nav-item { width: 100%; display: flex; align-items: center; gap: 14px; min-height: 34px; padding: 7px 15px; border: 0; border-radius: 2px; background: transparent; color: var(--ink); text-align: left; }
+    .nav-item:hover { background: #f2f5fa; }
+    .nav-item.active { background: #dce8ff; color: #111827; font-weight: 600; }
+    .nav-item .icon { width: 17px; height: 17px; color: #64748b; }
+    .nav-item.active .icon { color: var(--blue); }
+    .beta { margin-left: 2px; border-radius: 8px; background: var(--blue); color: #fff; padding: 2px 6px; font-size: 9px; font-weight: 700; }
+    .sidebar-bottom { margin-top: auto; border-top: 1px solid var(--line); padding: 16px 24px 0; }
+    .sidebar-link { display: flex; align-items: center; gap: 12px; color: var(--ink); margin-bottom: 4px; }
+    .sidebar-link .icon { color: #64748b; }
+    .sidebar-link small { display: block; color: var(--muted); margin-top: 2px; }
+
+    .content { min-width: 0; min-height: 0; overflow: auto; background: var(--surface); padding: 36px 48px 68px; }
+    .content-header { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 34px; }
+    .content-header h1 { display: inline; margin: 0; font-size: 17px; line-height: 1.2; font-weight: 650; }
+    .feedback { margin-left: 16px; color: var(--blue); font-size: 12px; text-decoration: none; }
+    .feedback:hover { text-decoration: underline; }
+    .primary { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--blue); border-radius: 5px; padding: 9px 14px; color: #fff; background: var(--blue); box-shadow: 0 2px 4px rgba(23,100,232,.16); }
+    .primary:hover { background: var(--blue-dark); }
+    .secondary { display: inline-flex; align-items: center; gap: 8px; border: 1px solid #cbd5e1; border-radius: 5px; padding: 8px 12px; color: var(--ink); background: #fff; }
+    .secondary:hover { border-color: var(--blue); color: var(--blue); }
+    .page { display: none; }
+    .page.active { display: block; animation: reveal .16s ease-out; }
+    @keyframes reveal { from { opacity: .4; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
+
+    .usage-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 60px; margin: 0 16px 31px; }
+    .usage-title { display: flex; align-items: center; gap: 8px; color: #374151; font-size: 12px; }
+    .usage-title .icon { width: 16px; height: 16px; color: #9ca3af; }
+    .usage-value { display: block; margin-top: 10px; color: #6b7280; font-size: 14px; font-style: italic; font-weight: 400; }
+    .toolbar { display: flex; align-items: center; gap: 24px; margin-bottom: 18px; }
+    .search-box { width: 279px; height: 40px; display: flex; align-items: center; gap: 9px; padding: 0 13px; border: 1px solid #cbd5e1; border-radius: 5px; background: #fff; color: #6b7280; }
+    .search-box input { width: 100%; border: 0; outline: 0; color: var(--ink); }
+    .search-box input::placeholder { color: #9ca3af; }
+    .switch-control { display: flex; align-items: center; gap: 8px; color: var(--ink); white-space: nowrap; }
+    .switch-control input { position: absolute; opacity: 0; pointer-events: none; }
+    .switch { width: 31px; height: 18px; display: inline-block; position: relative; border-radius: 12px; background: #aeb4bb; transition: .16s; }
+    .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: .16s; }
+    .switch-control input:checked + .switch { background: var(--blue); }
+    .switch-control input:checked + .switch::after { left: 16px; }
+
+    .table-wrap { overflow: auto; border-top: 1px solid var(--line); }
+    table { width: 100%; min-width: 890px; border-collapse: collapse; table-layout: fixed; }
+    th { height: 33px; border-bottom: 1px solid var(--line); color: #111827; text-align: left; font-weight: 650; font-size: 12px; white-space: nowrap; }
+    td { height: 41px; border-bottom: 1px solid #edf0f3; color: #374151; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    th:first-child, td:first-child { width: 38px; }
+    th:nth-child(2), td:nth-child(2) { width: 28px; }
+    th:nth-child(3), td:nth-child(3) { width: 32px; }
+    th:nth-child(4), td:nth-child(4) { width: 132px; }
+    th:nth-child(5), td:nth-child(5) { width: 120px; }
+    th:nth-child(6), td:nth-child(6) { width: 140px; }
+    th:nth-child(7), td:nth-child(7) { width: 150px; }
+    th:nth-child(8), td:nth-child(8) { width: 72px; }
+    th:nth-child(9), td:nth-child(9) { width: 105px; }
+    th:last-child, td:last-child { width: 134px; }
+    th, td { padding: 0 8px; }
+    th:first-child, td:first-child { padding-left: 16px; }
+    #page-containers table { min-width: 860px; }
+    #page-containers th, #page-containers td { padding-left: 5px; padding-right: 5px; }
+    #page-containers th:first-child, #page-containers td:first-child { padding-left: 10px; }
+    #page-containers th:first-child, #page-containers td:first-child { width: 30px; }
+    #page-containers th:nth-child(2), #page-containers td:nth-child(2) { width: 22px; }
+    #page-containers th:nth-child(3), #page-containers td:nth-child(3) { width: 24px; }
+    #page-containers th:nth-child(4), #page-containers td:nth-child(4) { width: 105px; }
+    #page-containers th:nth-child(5), #page-containers td:nth-child(5) { width: 88px; }
+    #page-containers th:nth-child(6), #page-containers td:nth-child(6) { width: 118px; }
+    #page-containers th:nth-child(7), #page-containers td:nth-child(7) { width: 100px; }
+    #page-containers th:nth-child(8), #page-containers td:nth-child(8) { width: 55px; }
+    #page-containers th:nth-child(9), #page-containers td:nth-child(9) { width: 88px; }
+    #page-containers th:last-child, #page-containers td:last-child { width: 128px; }
+    .check { width: 17px; height: 17px; accent-color: var(--blue); }
+    .expand { border: 0; background: transparent; padding: 2px; color: var(--blue); }
+    .status-dot { width: 10px; height: 10px; display: inline-block; border-radius: 50%; border: 1px solid #94a3b8; }
+    .status-dot.running { background: var(--green); border-color: var(--green); }
+    .name-link { color: #334155; text-decoration: underline; text-decoration-color: #aab2bf; text-underline-offset: 3px; }
+    .name-link:hover { color: var(--blue); }
+    .row-actions { display: flex; align-items: center; gap: 6px; }
+    .row-action { width: 26px; height: 26px; display: grid; place-items: center; border: 0; background: transparent; color: var(--blue); padding: 2px; border-radius: 4px; }
+    .row-action:hover { background: var(--blue-soft); }
+    .row-action.danger { color: var(--red); }
+    .empty-table { padding: 54px 20px 58px; text-align: center; color: var(--muted); }
+    .empty-table strong { display: block; margin-bottom: 8px; color: #374151; font-size: 14px; }
+
+    .walkthroughs { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 28px; }
+    .walkthroughs h2 { margin: 0 0 22px; font-size: 18px; }
+    .walkthrough-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .walkthrough { display: grid; grid-template-columns: 120px 1fr; min-height: 80px; border: 1px solid var(--line); border-radius: 2px; overflow: hidden; background: #fff; }
+    .walkthrough-art { display: grid; place-items: center; background: #0e3e80; color: #4ade80; }
+    .walkthrough-art .icon { width: 31px; height: 31px; stroke-width: 1.5; }
+    .walkthrough-body { padding: 16px; }
+    .walkthrough-body strong { font-size: 14px; }
+    .walkthrough-body span { display: block; margin-top: 15px; color: var(--muted); font-size: 12px; }
+    .learning-link { display: inline-block; margin-top: 16px; color: var(--blue); text-decoration: none; }
+
+    .subpage { max-width: 1080px; }
+    .subpage-intro { margin: -10px 0 24px; color: var(--muted); }
+    .data-table { table-layout: auto; min-width: 0; }
+    .data-table th, .data-table td { padding: 0 14px; }
+    .data-table td { height: 48px; }
+    .tag { display: inline-block; border-radius: 4px; padding: 3px 7px; background: #eef2f7; color: #475569; font-size: 11px; }
+    .agent-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 14px; }
+    .agent-card { border: 1px solid var(--line); padding: 17px; border-radius: 4px; background: #fff; }
+    .agent-card h3 { margin: 0 0 7px; font-size: 14px; }
+    .agent-card p { min-height: 32px; margin: 0 0 12px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+    .agent-card code { color: var(--blue); font-size: 11px; }
+    .logs-layout { display: grid; grid-template-columns: 260px minmax(0,1fr); min-height: 420px; border: 1px solid var(--line); }
+    .log-list { border-right: 1px solid var(--line); padding: 15px; }
+    .log-list label { display: block; margin-bottom: 7px; color: var(--muted); font-size: 12px; }
+    .log-list select { width: 100%; border: 1px solid #cbd5e1; border-radius: 4px; padding: 9px; background: #fff; }
+    .log-view { min-width: 0; padding: 17px; background: #0d1422; color: #d9e6ff; }
+    .log-view pre { max-height: 390px; margin: 0; overflow: auto; white-space: pre-wrap; font: 12px/1.65 "Cascadia Code", Consolas, monospace; }
+    .placeholder { min-height: 400px; display: grid; place-items: center; border: 1px dashed #cbd5e1; color: var(--muted); text-align: center; }
+    .placeholder .icon { width: 42px; height: 42px; margin-bottom: 14px; color: #9ca3af; }
+    .placeholder strong { display: block; margin-bottom: 7px; color: #475569; }
+
+    .statusbar { display: flex; align-items: center; gap: 22px; padding: 0 16px; border-top: 1px solid var(--line); background: #fff; color: #64748b; font-size: 11px; }
+    .status-online { display: inline-flex; align-items: center; gap: 8px; color: #166534; }
+    .status-online::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+    .statusbar .spacer { flex: 1; }
+
+    .modal-backdrop { position: fixed; inset: 0; z-index: 20; display: none; place-items: center; background: rgba(15,23,42,.38); }
+    .modal-backdrop.open { display: grid; }
+    .modal { width: min(480px, calc(100vw - 40px)); border-radius: 8px; background: #fff; box-shadow: var(--shadow); }
+    .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 20px 22px; border-bottom: 1px solid var(--line); }
+    .modal-header h2 { margin: 0; font-size: 17px; }
+    .icon-button { border: 0; background: transparent; color: #64748b; padding: 4px; }
+    .form { padding: 20px 22px 22px; }
+    .form-row { margin-bottom: 15px; }
+    .form-row label { display: block; margin-bottom: 6px; color: #374151; font-size: 12px; font-weight: 600; }
+    .form-row input { width: 100%; border: 1px solid #cbd5e1; border-radius: 4px; padding: 10px; }
+    .form-hint { margin: -7px 0 15px; color: var(--muted); font-size: 11px; }
+    .form-actions { display: flex; justify-content: flex-end; gap: 9px; padding-top: 5px; }
+    .toast { position: fixed; right: 24px; bottom: 52px; z-index: 30; display: none; max-width: 380px; padding: 12px 15px; border-radius: 5px; color: #fff; background: #1f2937; box-shadow: var(--shadow); }
+    .toast.open { display: block; }
+    .toast.error { background: #9f1239; }
+
+    @media (max-width: 1000px) {
+      .content { padding: 28px 28px 58px; }
+      .brand { min-width: 185px; }
+      .top-actions { gap: 9px; }
+      .usage-grid { gap: 30px; }
+      .agent-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    }
+    @media (max-width: 760px) {
+      body { min-width: 0; }
+      .topbar { padding: 0 14px; gap: 10px; }
+      .brand { min-width: auto; }
+      .personal, .top-actions .top-action:nth-child(-n+3), .top-search kbd { display: none; }
+      .top-search { width: auto; flex: 1; }
+      .workspace { grid-template-columns: 70px minmax(0,1fr); }
+      .sidebar { padding-top: 14px; }
+      .profile { justify-content: center; padding: 0 0 16px; }
+      .profile > div:last-child, .nav-label, .nav-item span, .sidebar-bottom { display: none; }
+      .nav { padding: 0 8px; }
+      .nav-item { justify-content: center; padding: 9px 0; }
+      .content { padding: 25px 18px 50px; }
+      .usage-grid { grid-template-columns: 1fr; gap: 18px; margin-inline: 0; }
+      .walkthrough-grid { grid-template-columns: 1fr; }
+      .walkthrough { grid-template-columns: 90px 1fr; }
+      .agent-grid { grid-template-columns: 1fr; }
+      .logs-layout { grid-template-columns: 1fr; }
+      .log-list { border-right: 0; border-bottom: 1px solid var(--line); }
+      .statusbar { gap: 10px; }
+      .statusbar span:nth-child(n+3) { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <svg aria-hidden="true" width="0" height="0" style="position:absolute"><defs>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M3.5 8.5 12 4l8.5 4.5v7L12 20l-8.5-4.5z"/><path d="M12 20v-8.5M3.8 8.6 12 13l8.2-4.4M8 6.1l8.3 4.4"/></symbol>
+    <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 3 8 4.3v9.4L12 21l-8-4.3V7.3z"/><path d="M12 12.2 20 7.5M12 12.2 4 7.5M12 12.2V21"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="m4 17 4.8-4.8 3.2 3 2.3-2.3L20 18"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h4M9 13h6M9 17h6"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M17 9a4 4 0 0 1 0 6M19.5 6.5a7.5 7.5 0 0 1 0 11"/></symbol>
+    <symbol id="i-kube" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4v4M12 16v4M4 12h4M16 12h4M6.3 6.3l2.8 2.8M14.9 14.9l2.8 2.8M17.7 6.3l-2.8 2.8M9.1 14.9l-2.8 2.8"/></symbol>
+    <symbol id="i-build" viewBox="0 0 24 24"><path d="m14 6 4 4M4 20l4.5-1 9.8-9.8a2.8 2.8 0 0 0-4-4L4.5 15z"/><path d="m14 14 4 4M17 21h4"/></symbol>
+    <symbol id="i-model" viewBox="0 0 24 24"><path d="M5 7h14v10H5zM8 4h8M8 20h8"/><path d="M9 11h6M9 14h4"/></symbol>
+    <symbol id="i-hub" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><path d="M12 7v4M12 11 6 16M12 11l6 5"/></symbol>
+    <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M9 4h3a2 2 0 1 1 4 0v2h3v5h-2a2 2 0 1 0 0 4h2v5h-5v-2a2 2 0 1 0-4 0v2H5v-5h2a2 2 0 1 0 0-4H5V9h4z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.7 9a2.4 2.4 0 1 1 4.2 1.6c-1.2 1.2-1.9 1.5-1.9 3M12 17h.01"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 8h18c0-1-3-1-3-8M10 21h4"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m19 13 2-1-2-1-.5-2 1-1-2-2-1 1-2-.5-1-2-1 2-2 .5-1-1-2 2 1 1-.5 2-2 1 2 1 .5 2-1 1 2 2 1-1 2 .5 1 2 1-2 2-.5 1 1 2-2-1-1z"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 4h4l1 3H9zM7 7l1 13h8l1-13M10 10v7M14 10v7"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5M13 17h6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 4 8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4"/></symbol>
+  </defs></svg>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand"><div class="brand-mark"><svg class="icon icon-fill"><use href="#i-box"/></svg></div><span>vbox</span><span class="personal">LOCAL</span></div>
+      <label class="top-search"><svg class="icon"><use href="#i-search"/></svg><input id="globalSearch" placeholder="Search" aria-label="全局搜索"><kbd>Ctrl K</kbd></label>
+      <div class="top-actions">
+        <button class="top-action" title="帮助" aria-label="帮助"><svg class="icon"><use href="#i-help"/></svg></button>
+        <button class="top-action" title="通知" aria-label="通知"><svg class="icon"><use href="#i-bell"/></svg><span class="notification">1</span></button>
+        <button class="top-action" title="Agent API" aria-label="Agent API" data-view="agent"><svg class="icon"><use href="#i-puzzle"/></svg></button>
+        <button class="top-action" title="设置" aria-label="设置" data-view="settings"><svg class="icon"><use href="#i-settings"/></svg></button>
+        <button class="top-action" title="应用" aria-label="应用"><svg class="icon"><use href="#i-grid"/></svg></button>
+        <div class="avatar" aria-label="本机用户">V</div>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="profile"><div class="profile-avatar">⌁</div><div><strong>Local runtime</strong><small>本机 vbox 引擎</small></div></div>
+        <nav class="nav" aria-label="主导航">
+          <div class="nav-group">
+            <div class="nav-label">运行</div>
+            <button class="nav-item active" data-view="containers"><svg class="icon"><use href="#i-cube"/></svg><span>Containers</span></button>
+            <button class="nav-item" data-view="images"><svg class="icon"><use href="#i-image"/></svg><span>Images</span></button>
+            <button class="nav-item" data-view="logs"><svg class="icon"><use href="#i-file"/></svg><span>Logs</span></button>
+            <button class="nav-item" data-view="volumes"><svg class="icon"><use href="#i-volume"/></svg><span>Volumes</span></button>
+            <button class="nav-item" data-view="kubernetes"><svg class="icon"><use href="#i-kube"/></svg><span>Kubernetes</span></button>
+            <button class="nav-item" data-view="builds"><svg class="icon"><use href="#i-build"/></svg><span>Builds</span></button>
+            <button class="nav-item" data-view="models"><svg class="icon"><use href="#i-model"/></svg><span>Models</span></button>
+            <button class="nav-item" data-view="registry"><svg class="icon"><use href="#i-hub"/></svg><span>Registry</span></button>
+            <button class="nav-item" data-view="agent"><svg class="icon"><use href="#i-puzzle"/></svg><span>Agent API</span><span class="beta">AI</span></button>
+          </div>
+          <div class="nav-group">
+            <div class="nav-label">扩展</div>
+            <button class="nav-item" data-view="extensions"><svg class="icon"><use href="#i-puzzle"/></svg><span>Extensions</span></button>
+          </div>
+        </nav>
+        <div class="sidebar-bottom"><div class="sidebar-link"><svg class="icon"><use href="#i-settings"/></svg><div><strong>Settings</strong><small>管理 vbox server</small></div></div></div>
+      </aside>
+
+      <main class="content">
+        <div class="content-header"><div><h1 id="pageTitle">Containers</h1><a class="feedback" href="#" onclick="return false">Give feedback</a></div><button id="newContainer" class="primary"><svg class="icon"><use href="#i-plus"/></svg>Run container</button></div>
+
+        <section id="page-containers" class="page active">
+          <div class="usage-grid"><div><div class="usage-title">Container CPU usage <svg class="icon"><use href="#i-info"/></svg></div><strong id="cpuUsage" class="usage-value">No containers are running.</strong></div><div><div class="usage-title">Container memory usage <svg class="icon"><use href="#i-info"/></svg></div><strong id="memoryUsage" class="usage-value">No containers are running.</strong></div></div>
+          <div class="toolbar"><label class="search-box"><svg class="icon"><use href="#i-search"/></svg><input id="containerSearch" placeholder="Search containers" aria-label="搜索容器"></label><label class="switch-control"><input id="runningOnly" type="checkbox"><span class="switch"></span><span>Only show running containers</span></label></div>
+          <div class="table-wrap"><table aria-label="容器列表"><thead><tr><th><input class="check" type="checkbox" aria-label="全选"></th><th></th><th></th><th>Name</th><th>Container ID</th><th>Image</th><th>Port(s)</th><th>CPU (%)</th><th>Last started</th><th>Actions</th></tr></thead><tbody id="containersBody"></tbody></table></div>
+          <div class="walkthroughs"><h2>Walkthroughs</h2><div class="walkthrough-grid"><div class="walkthrough"><div class="walkthrough-art"><svg class="icon"><use href="#i-layers"/></svg></div><div class="walkthrough-body"><strong>Run your first container</strong><span>Pull an OCI image and start it from the browser.</span></div></div><div class="walkthrough"><div class="walkthrough-art"><svg class="icon"><use href="#i-terminal"/></svg></div><div class="walkthrough-body"><strong>Debug with Agent API</strong><span>Use JSON tools or the CLI when an agent needs control.</span></div></div></div><a class="learning-link" href="#" onclick="return false">Open vbox documentation</a></div>
+        </section>
+
+        <section id="page-images" class="page subpage"><p class="subpage-intro">本地 OCI / Docker Registry 镜像。容器运行时会按需拉取缺失镜像。</p><div class="table-wrap"><table class="data-table"><thead><tr><th>Repository</th><th>Tag</th><th>Image ID</th><th>Platform</th><th>Size</th><th>Actions</th></tr></thead><tbody id="imagesBody"></tbody></table></div></section>
+        <section id="page-logs" class="page subpage"><p class="subpage-intro">查看容器标准输出和错误输出，适合浏览器内快速调试。</p><div class="logs-layout"><div class="log-list"><label for="logContainer">Container</label><select id="logContainer"><option value="">选择容器</option></select><button id="refreshLogs" class="secondary" style="margin-top:12px;width:100%;justify-content:center"><svg class="icon"><use href="#i-search"/></svg>Refresh logs</button></div><div class="log-view"><pre id="logsOutput">选择一个容器查看日志。</pre></div></div></section>
+        <section id="page-agent" class="page subpage"><p class="subpage-intro">AI agent 的一级控制面：机器可读 schema、诊断和容器生命周期工具。</p><div id="agentGrid" class="agent-grid"></div></section>
+        <section id="page-placeholder" class="page subpage"><div class="placeholder"><div><svg class="icon"><use href="#i-box"/></svg><strong id="placeholderTitle">此模块尚未启用</strong><span id="placeholderText">当前版本先聚焦本机容器、镜像、日志和 Agent 调试。</span></div></div></section>
+      </main>
+    </div>
+
+    <footer class="statusbar"><span class="status-online" id="engineStatus">Engine running</span><span>vbox server · browser mode</span><span class="spacer"></span><span id="runtimeStatus">Runtime checking…</span><span>Data: local</span></footer>
+  </div>
+
+  <div id="runModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="runTitle"><div class="modal"><div class="modal-header"><h2 id="runTitle">Run a new container</h2><button class="icon-button" data-close="runModal" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div><form id="runForm" class="form"><div class="form-row"><label for="runImage">Image</label><input id="runImage" required placeholder="nginx:latest" autocomplete="off"></div><div class="form-row"><label for="runName">Name</label><input id="runName" placeholder="vbox-nginx" autocomplete="off"></div><div class="form-row"><label for="runPorts">Publish ports</label><input id="runPorts" placeholder="8080:80"></div><p class="form-hint">多个端口用逗号分隔；首次使用 Linux 镜像会自动准备 vbox runtime。</p><div class="form-row"><label for="runCommand">Command（可选）</label><input id="runCommand" placeholder="留空使用镜像默认命令"></div><div class="form-actions"><button type="button" class="secondary" data-close="runModal">Cancel</button><button type="submit" class="primary">Run container</button></div></form></div></div>
+  <div id="loginModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="loginTitle"><div class="modal"><div class="modal-header"><h2 id="loginTitle">登录 vbox server</h2></div><form id="loginForm" class="form"><div class="form-row"><label for="loginPassword">Management password</label><input id="loginPassword" type="password" required autocomplete="current-password"></div><div class="form-actions"><button type="submit" class="primary">Sign in</button></div></form></div></div>
+  <div id="toast" class="toast" role="status"></div>
+
+  <script>
+    const state = { view: 'containers', containers: [], images: [], doctor: null, token: sessionStorage.getItem('vbox.jwt') || '' };
+    const $ = (selector) => document.querySelector(selector);
+    const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    const icon = (name) => `<svg class="icon"><use href="#i-${name}"></use></svg>`;
+    let toastTimer;
+
+    function showToast(message, error = false) {
+      const toast = $('#toast'); toast.textContent = message; toast.className = `toast open${error ? ' error' : ''}`;
+      clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.className = 'toast', 3500);
+    }
+    function openModal(id) { $('#' + id).classList.add('open'); }
+    function closeModal(id) { $('#' + id).classList.remove('open'); }
+    function formatDate(seconds) { if (!seconds) return '—'; return new Date(Number(seconds) * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+    function shortId(id) { return String(id || '—').replace(/^sha256:/, '').slice(0, 12); }
+    function portsText(ports) { return (ports || []).map((port) => `${port.host}:${port.container}`).join(', ') || '—'; }
+    function shellWords(value) { return value.trim() ? value.trim().split(/\s+/) : []; }
+
+    async function api(path, options = {}) {
+      const headers = { Accept: 'application/json', ...(options.headers || {}) };
+      if (state.token) headers.Authorization = `Bearer ${state.token}`;
+      if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+      const response = await fetch(path, { ...options, headers });
+      const text = await response.text();
+      let body = text;
+      try { body = text ? JSON.parse(text) : null; } catch (_) { /* plain text logs */ }
+      if (response.status === 401 && path !== '/api/v1/auth/login') { openModal('loginModal'); throw new Error('需要登录'); }
+      if (!response.ok) throw new Error(body?.error || body?.stderr || body || `HTTP ${response.status}`);
+      return body;
+    }
+
+    function showPage(view) {
+      state.view = view;
+      document.querySelectorAll('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
+      document.querySelectorAll('.page').forEach((page) => page.classList.remove('active'));
+      const titles = { containers: 'Containers', images: 'Images', logs: 'Logs', agent: 'Agent API', volumes: 'Volumes', kubernetes: 'Kubernetes', builds: 'Builds', models: 'Models', registry: 'Registry', extensions: 'Extensions', settings: 'Settings' };
+      $('#pageTitle').textContent = titles[view] || 'vbox';
+      const page = $('#page-' + view) || $('#page-placeholder'); page.classList.add('active');
+      $('#newContainer').style.display = view === 'containers' ? 'inline-flex' : 'none';
+      if (!$('#page-' + view)) { $('#placeholderTitle').textContent = `${titles[view] || '此模块'} 尚未启用`; $('#placeholderText').textContent = '当前版本先聚焦本机容器、镜像、日志和 Agent 调试。'; }
+      if (view === 'containers') refresh();
+      if (view === 'images') renderImages();
+      if (view === 'logs') renderLogSelect();
+      if (view === 'agent') loadAgent();
+    }
+
+    function renderContainers() {
+      const query = ($('#containerSearch').value || $('#globalSearch').value || '').toLowerCase();
+      const runningOnly = $('#runningOnly').checked;
+      const list = state.containers.filter((item) => (!runningOnly || item.status === 'running') && [item.name, item.image, item.id].join(' ').toLowerCase().includes(query));
+      const body = $('#containersBody');
+      if (!list.length) {
+        body.innerHTML = `<tr><td colspan="10"><div class="empty-table"><strong>${runningOnly ? 'No containers are running.' : 'No containers yet.'}</strong><span>Run an OCI image to see it here.</span></div></td></tr>`;
+        return;
+      }
+      body.innerHTML = list.map((item) => {
+        const running = item.status === 'running';
+        const action = running ? `<button class="row-action" data-action="stop" data-name="${esc(item.name)}" title="Stop">${icon('stop')}</button>` : `<button class="row-action" data-action="start" data-name="${esc(item.name)}" title="Start">${icon('play')}</button>`;
+        return `<tr><td><input class="check" type="checkbox" aria-label="选择 ${esc(item.name)}"></td><td><button class="expand" title="Inspect">${icon('chevron')}</button></td><td><span class="status-dot${running ? ' running' : ''}" title="${esc(item.status)}"></span></td><td><button class="name-link" data-action="logs" data-name="${esc(item.name)}">${esc(item.name)}</button></td><td>${esc(shortId(item.id))}</td><td title="${esc(item.image)}">${esc(item.image)}</td><td>${esc(portsText(item.ports))}</td><td>${running ? '—' : 'N/A'}</td><td>${esc(formatDate(item.created_at))}</td><td><div class="row-actions">${action}<button class="row-action" data-action="logs" data-name="${esc(item.name)}" title="Logs">${icon('file')}</button><button class="row-action danger" data-action="rm" data-name="${esc(item.name)}" title="Remove">${icon('trash')}</button><button class="row-action" data-action="more" data-name="${esc(item.name)}" title="More">${icon('more')}</button></div></td></tr>`;
+      }).join('');
+    }
+
+    function renderImages() {
+      const body = $('#imagesBody');
+      if (!state.images.length) { body.innerHTML = `<tr><td colspan="6"><div class="empty-table"><strong>No images yet.</strong><span>Run a container or use <code>vbox pull IMAGE</code>.</span></div></td></tr>`; return; }
+      body.innerHTML = state.images.map((item) => `<tr><td>${esc(item.reference)}</td><td><span class="tag">${esc((item.reference.split(':').pop() || 'latest'))}</span></td><td>${esc(shortId(item.digest))}</td><td>${esc(item.os)}/${esc(item.architecture)}</td><td>${esc(formatBytes(item.size))}</td><td><button class="row-action danger" data-action="rmi" data-image="${esc(item.reference)}" title="Remove">${icon('trash')}</button></td></tr>`).join('');
+    }
+    function formatBytes(bytes) { let value = Number(bytes || 0), unit = 'B'; if (value > 1024) { value /= 1024; unit = 'KiB'; } if (value > 1024) { value /= 1024; unit = 'MiB'; } if (value > 1024) { value /= 1024; unit = 'GiB'; } return `${value.toFixed(1)} ${unit}`; }
+    function renderLogSelect() { const select = $('#logContainer'); const current = select.value; select.innerHTML = `<option value="">选择容器</option>` + state.containers.map((item) => `<option value="${esc(item.name)}">${esc(item.name)}</option>`).join(''); if (state.containers.some((item) => item.name === current)) select.value = current; }
+    function renderAgent(schema) { const tools = schema?.tools || []; $('#agentGrid').innerHTML = tools.map((tool) => `<article class="agent-card"><h3>${esc(tool.name)}</h3><p>Machine-readable vbox tool for agent debugging.</p><code>${esc(tool.method)} ${esc(tool.path)}</code></article>`).join('') || '<div class="empty-table">Agent schema unavailable.</div>'; }
+
+    async function refresh() {
+      try {
+        const [doctor, containers, images] = await Promise.all([api('/api/v1/doctor'), api('/api/v1/containers'), api('/api/v1/images')]);
+        state.doctor = doctor; state.containers = containers || []; state.images = images || [];
+        const running = state.containers.filter((item) => item.status === 'running').length;
+        $('#cpuUsage').textContent = running ? `${running} running · usage metrics unavailable` : 'No containers are running.';
+        $('#memoryUsage').textContent = running ? `${running} running · usage metrics unavailable` : 'No containers are running.';
+        $('#runtimeStatus').textContent = doctor?.runtime?.backend || 'Runtime ready';
+        renderContainers(); if (state.view === 'images') renderImages(); if (state.view === 'logs') renderLogSelect();
+      } catch (error) { showToast(error.message, true); }
+    }
+    async function loadAgent() { try { renderAgent(await api('/openapi.json')); } catch (error) { showToast(error.message, true); } }
+    async function loadLogs(name) { if (!name) { $('#logsOutput').textContent = '选择一个容器查看日志。'; return; } try { $('#logsOutput').textContent = await api(`/api/v1/containers/${encodeURIComponent(name)}/logs`); } catch (error) { showToast(error.message, true); } }
+
+    document.querySelectorAll('[data-view]').forEach((item) => item.addEventListener('click', (event) => { event.preventDefault(); showPage(item.dataset.view); }));
+    $('#containerSearch').addEventListener('input', renderContainers); $('#globalSearch').addEventListener('input', () => { if (state.view === 'containers') renderContainers(); }); $('#runningOnly').addEventListener('change', renderContainers);
+    $('#newContainer').addEventListener('click', () => openModal('runModal'));
+    document.querySelectorAll('[data-close]').forEach((item) => item.addEventListener('click', () => closeModal(item.dataset.close)));
+    $('#runForm').addEventListener('submit', async (event) => { event.preventDefault(); const body = { image: $('#runImage').value.trim(), detach: true, publish: shellWords($('#runPorts').value.replaceAll(',', ' ')) }; const name = $('#runName').value.trim(); const command = shellWords($('#runCommand').value); if (name) body.name = name; if (command.length) body.command = command; try { const result = await api('/api/v1/containers/run', { method: 'POST', body: JSON.stringify(body) }); if (!result.ok) throw new Error(result.stderr || 'container failed'); closeModal('runModal'); showToast('Container started'); await refresh(); } catch (error) { showToast(error.message, true); } });
+    $('#loginForm').addEventListener('submit', async (event) => { event.preventDefault(); try { const result = await api('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ password: $('#loginPassword').value }) }); if (result.access_token) { state.token = result.access_token; sessionStorage.setItem('vbox.jwt', state.token); closeModal('loginModal'); $('#loginPassword').value = ''; showToast('Signed in'); await refresh(); } } catch (error) { showToast(error.message, true); } });
+    $('#logContainer').addEventListener('change', (event) => loadLogs(event.target.value)); $('#refreshLogs').addEventListener('click', () => loadLogs($('#logContainer').value));
+    document.addEventListener('click', async (event) => { const button = event.target.closest('[data-action]'); if (!button) return; const action = button.dataset.action; const name = button.dataset.name; try { if (action === 'logs') { showPage('logs'); $('#logContainer').value = name; await loadLogs(name); return; } if (action === 'more') { showToast(`Inspect: ${name}`); return; } if (action === 'rmi') { const result = await api('/api/v1/images/rm', { method: 'POST', body: JSON.stringify({ image: button.dataset.image }) }); if (!result.ok) throw new Error(result.stderr || 'remove failed'); } else { const result = await api(`/api/v1/containers/${encodeURIComponent(name)}/${action}`, { method: 'POST' }); if (!result.ok) throw new Error(result.stderr || `${action} failed`); } await refresh(); showToast(action === 'rm' || action === 'rmi' ? 'Removed' : `Container ${action}ed`); } catch (error) { showToast(error.message, true); } });
+    document.addEventListener('keydown', (event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); $('#globalSearch').focus(); } if (event.key === 'Escape') { closeModal('runModal'); closeModal('loginModal'); } });
+    refresh();
+  </script>
+</body>
+</html>

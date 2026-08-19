@@ -3,6 +3,7 @@ param(
     [string]$InstallDir,
     [switch]$NoPathUpdate,
     [switch]$SkipBuild,
+    [switch]$SkipWslSetup,
     [switch]$Help
 )
 
@@ -14,12 +15,13 @@ function Show-Usage {
 vbox installer
 
 Usage:
-  .\install.ps1 [-InstallDir <dir>] [-NoPathUpdate] [-SkipBuild]
+  .\install.ps1 [-InstallDir <dir>] [-NoPathUpdate] [-SkipBuild] [-SkipWslSetup]
 
 Options:
   -InstallDir     Destination for vbox.exe. Default: %LOCALAPPDATA%\vbox\bin
   -NoPathUpdate   Do not add destination to the current user's PATH.
   -SkipBuild      Reuse an existing target\release\vbox.exe.
+  -SkipWslSetup   Do not request the one-time WSL2 feature installation.
   -Help           Show this help.
 '@ | Write-Host
 }
@@ -35,6 +37,30 @@ $manifest = Join-Path $repoDir 'Cargo.toml'
 if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
     throw "Cargo.toml not found in repository root: $repoDir"
 }
+
+function Ensure-Wsl2 {
+    if ($SkipWslSetup) {
+        return
+    }
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        throw 'wsl.exe is not available. Use Windows Update or enable WSL, then rerun install.ps1.'
+    }
+
+    & wsl.exe --status 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        return
+    }
+
+    Write-Host 'WSL2 is not ready. Requesting the standard Windows WSL installation (administrator approval may appear)...'
+    $process = Start-Process -FilePath 'wsl.exe' -ArgumentList @('--install', '--no-distribution') -Verb RunAs -Wait -PassThru
+    if ($process.ExitCode -ne 0) {
+        throw "WSL2 installation failed with exit code $($process.ExitCode)"
+    }
+    Write-Host 'WSL2 feature installation completed. Windows may require a reboot; reboot, then rerun install.ps1.'
+    exit 0
+}
+
+Ensure-Wsl2
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:VBOX_INSTALL_DIR)) {

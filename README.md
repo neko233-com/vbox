@@ -17,14 +17,14 @@ Rust Docker-compatible MVP. Intended for local development, experiments, and lea
 | 构建 / Build | Rust stable + Cargo 构建本地 release 二进制。 |
 | 安装 / Install | `install.ps1` 支持 Windows 用户目录安装；`install.sh` 支持 Linux/macOS 用户目录安装。 |
 | 镜像 / Images | 从 Docker Registry v2 / OCI registry 拉取 manifest、config、layer；校验 layer SHA-256，解压 tar/gzip/zstd，生成本地 rootfs。 |
-| CLI / CLI | `info`、`pull`、`images`、`rmi`、`create`、`run`、`ps`、`inspect`、`start`、`stop`、`exec`、`logs`、`rm`。 |
-| 运行时 / Runtime | 单机、本地原生进程 runner；Linux host + Linux image 使用 `chroot`（通常需要 root），Windows 仅运行 Windows-native image/process。 |
+| CLI / CLI | `info`、`doctor`、`agent`、`serve`、`server start/stop/status`、`pull`、`images`、`rmi`、`create`、`run`、`ps`、`inspect`、`start`、`stop`、`exec`、`logs`、`rm`。 |
+| 运行时 / Runtime | 单机、本地原生进程 runner；Windows 原生进程走 Windows，Linux 镜像自动使用 vbox 管理的轻量 WSL2 Alpine runtime。 |
 | 兼容性 / Compatibility | 仅覆盖上述 Docker-like 子集；参数、错误码、输出格式、镜像格式不承诺完全一致。 |
 | 安全边界 / Security boundary | 无 namespaces/cgroups/seccomp 等强隔离；不要运行不可信镜像、脚本或用户输入。 |
 
-安装脚本只负责构建和复制 CLI，不创建虚拟机、WSL 环境、网络、卷或容器运行时。运行时能力随版本演进；先执行 `vbox --help`，不要依据 Docker 命令名推断 vbox 已支持同等行为。
+安装脚本默认检测并请求安装 WSL2；首次运行 Linux 镜像时只导入约 4 MB 的 vbox-managed Alpine runtime，不安装 Docker Desktop，不使用 `docker-desktop` distro。运行时能力随版本演进；先执行 `vbox --help`，不要依据 Docker 命令名推断 vbox 已支持同等行为。
 
-The installer only builds and copies the CLI. It does not create a VM, WSL environment, network, volume, or container runtime. Runtime features evolve with the source. Run `vbox --help` first; a Docker-shaped command name does not imply identical behavior.
+The installer checks and requests WSL2 by default. On the first Linux-image run, vbox imports only its small managed Alpine runtime; it does not install Docker Desktop or use the `docker-desktop` distro. Runtime features evolve with the source. Run `vbox --help` first; a Docker-shaped command name does not imply identical behavior.
 
 ## 安装 / Installation
 
@@ -76,9 +76,9 @@ If the current window still says that `vbox` is not recognized, use a new window
 & "$env:LOCALAPPDATA\vbox\bin\vbox.exe" --help
 ```
 
-`install.ps1` 只安装 CLI。Windows 能否运行 Linux 镜像、是否需要 WSL2/Hyper-V/虚拟机，取决于 vbox 当前运行时实现；脚本不会自动配置这些组件。
+`install.ps1` 默认会调用标准 `wsl.exe --install --no-distribution`（需要时弹出管理员确认）。若 Windows 要求重启，重启后再次运行脚本。可用 `-SkipWslSetup` 跳过。之后 vbox 首次运行 Linux 镜像时自动导入独立的 `vbox-runtime` WSL2 distro；Windows 原生镜像/进程不经过 WSL2。
 
-`install.ps1` installs only the CLI. Whether Linux images can run on Windows, and whether WSL2/Hyper-V/a VM is needed, depends on the current vbox runtime. The script does not configure those components.
+`install.ps1` calls the standard `wsl.exe --install --no-distribution` when WSL2 is not ready (administrator confirmation may appear). Reboot if Windows asks, then rerun it. Use `-SkipWslSetup` to skip. vbox imports its isolated `vbox-runtime` WSL2 distro on the first Linux-image run; Windows-native images/processes do not use WSL2.
 
 ### Linux / macOS
 
@@ -114,9 +114,9 @@ vbox --version
 vbox <subcommand> --help
 ```
 
-当前 CLI 已实现以下 Docker-like MVP 工作流：拉取镜像、查看/删除镜像、创建/运行/查看/启动/停止/执行/查看日志/删除容器、查看本地信息。
+当前 CLI 已实现以下 Docker-like MVP 工作流：拉取镜像、查看/删除镜像、创建/运行/查看/启动/停止/执行/查看日志/删除容器、查看本地信息、agent schema、HTTP 管理台。
 
-Current CLI implements the following Docker-like MVP workflow: pull, inspect/list/remove images; create/run/list/start/stop/exec/log/remove containers; and show local info.
+Current CLI implements the following Docker-like MVP workflow: pull, inspect/list/remove images; create/run/list/start/stop/exec/log/remove containers; local diagnostics; an agent schema; and a local HTTP management API.
 
 ```sh
 # 拉取镜像 / Pull an image
@@ -138,6 +138,61 @@ vbox logs demo
 vbox stop demo
 vbox rm demo
 ```
+
+### AI/agent 与 HTTP 管理台 / AI-agent and HTTP management
+
+CLI 是一级入口，agent 不需要解析人类表格：
+
+```sh
+vbox doctor --json
+vbox agent schema
+vbox agent doctor
+```
+
+默认管理台只监听 `127.0.0.1:8765`，默认不需要密码：
+
+浏览器管理台采用 Docker Desktop 风格：顶部搜索栏、运行时侧栏、Containers/Images/Logs 页面、容器表格、镜像操作、Walkthrough 和 Agent API 入口；点击 `Run container` 即可从页面启动 OCI 容器。
+
+```sh
+vbox server start
+```
+
+浏览器打开 <http://127.0.0.1:8765/>；API schema 在 `/openapi.json`，agent 工具在 `/api/v1/agent/tools`。如需外网监听，必须显式开启密码认证；JWT 为 HS256，登录后有效 30 天：
+
+```sh
+vbox server status
+vbox server stop
+```
+
+底层前台模式仍可用 `vbox serve`，便于调试和查看实时日志；后台模式日志写入 vbox 数据目录的 `server.log`。
+
+```sh
+VBOX_ADMIN_PASSWORD='change-me' vbox server start --bind 0.0.0.0:8765 --auth
+```
+
+PowerShell：
+
+```powershell
+$env:VBOX_ADMIN_PASSWORD = 'change-me'
+vbox server start --bind 0.0.0.0:8765 --auth
+```
+
+`VBOX_JWT_SECRET` 可覆盖签名密钥。管理台/agent API 是运维入口，不应直接暴露到公网；外网场景还应配合防火墙、TLS 或反向代理。
+
+### proxysss 网关链路 / proxysss gateway
+
+Windows 端口发布会把 host port 转发到 `vbox-runtime` 的 WSL2 eth0 地址，不会误连宿主机已有的 80 端口。因此 proxysss 可把 vbox 容器当普通 upstream：
+
+```powershell
+$env:VBOX_DATA_ROOT = "$PWD\_verify"
+vbox run --detach --name nginx --publish 18082:80 nginx:latest
+# proxysss upstream: http://127.0.0.1:18082
+curl.exe -I http://127.0.0.1:18082/
+vbox stop nginx
+vbox rm nginx
+```
+
+proxysss 默认 SSRF 防护可能拒绝 loopback upstream；本机验证需按 proxysss 文档显式配置测试策略，生产环境不要随意关闭。用 `_verify` 作为 `VBOX_DATA_ROOT` 可让测试数据集中在仓库目录，验证结束后删除该目录。
 
 当前版本不提供 `docker build` 等 Dockerfile 构建命令；`vbox pull` 需要 registry 中已有镜像。示例中的 `IMAGE`、选项名不代表 Docker 端到端兼容；以 `vbox <subcommand> --help` 为准。
 
@@ -161,9 +216,9 @@ Current vbox is a single-host MVP and is not equivalent to the Docker ecosystem:
 - No promise of Linux namespace, cgroup, seccomp, AppArmor, capability, user, or filesystem isolation semantics.
 - No promise that an image runs unchanged across platforms; Windows-native processes and Linux containers are different runtime problems.
 
-Linux 镜像运行目前依赖宿主机 `chroot`，需要相应权限；macOS/Windows 不执行 Linux ELF 镜像。Windows 重点是 CLI、Registry、镜像存储和 Windows-native 进程路径，不是隐式安装 WSL2/Hyper-V。
+Linux host + Linux image 运行目前依赖宿主机 `chroot` 和相应权限；Windows Linux image 使用自动管理的 WSL2 runtime；macOS 当前不执行 Linux ELF 镜像。Windows 原生进程路径不依赖 WSL2。
 
-Running Linux images currently depends on host `chroot` and suitable permissions; macOS/Windows do not execute Linux ELF images. Windows focus is the CLI, registry client, image store, and Windows-native process path—not implicit WSL2/Hyper-V installation.
+Linux host + Linux image currently uses host `chroot` and suitable permissions; Windows Linux images use the managed WSL2 runtime; macOS does not currently execute Linux ELF images. Windows-native processes do not depend on WSL2.
 
 安全提示 / Security note: vbox 不是安全沙箱。除非你已审计当前版本的隔离实现，否则不要把它用于不可信代码、生产多租户或需要宿主机安全保证的场景。主机路径挂载、环境变量、子进程权限、网络访问均应视为潜在宿主机暴露面。
 

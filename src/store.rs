@@ -46,6 +46,8 @@ pub struct ContainerRecord {
     pub image_digest: String,
     #[serde(default)]
     pub image_os: String,
+    #[serde(default)]
+    pub image_layers: Vec<LayerRecord>,
     pub rootfs: PathBuf,
     pub command: Vec<String>,
     pub env: Vec<String>,
@@ -54,8 +56,18 @@ pub struct ContainerRecord {
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
     pub detach: bool,
+    #[serde(default)]
+    pub ports: Vec<PortMapping>,
+    #[serde(default)]
+    pub proxy_pids: Vec<u32>,
     pub log_path: PathBuf,
     pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortMapping {
+    pub host: u16,
+    pub container: u16,
 }
 
 impl Store {
@@ -195,11 +207,13 @@ impl ContainerRecord {
         image: String,
         image_digest: String,
         image_os: String,
+        image_layers: Vec<LayerRecord>,
         rootfs: PathBuf,
         command: Vec<String>,
         env: Vec<String>,
         workdir: Option<String>,
         log_path: PathBuf,
+        ports: Vec<PortMapping>,
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -207,6 +221,7 @@ impl ContainerRecord {
             image,
             image_digest,
             image_os,
+            image_layers,
             rootfs,
             command,
             env,
@@ -215,6 +230,8 @@ impl ContainerRecord {
             pid: None,
             exit_code: None,
             detach: false,
+            ports,
+            proxy_pids: Vec::new(),
             log_path,
             created_at: now(),
         }
@@ -222,6 +239,11 @@ impl ContainerRecord {
 }
 
 fn data_root() -> PathBuf {
+    if let Ok(path) = std::env::var("VBOX_DATA_ROOT") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
     if let Some(path) = dirs::data_local_dir() {
         return path;
     }
