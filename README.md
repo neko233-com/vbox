@@ -157,7 +157,9 @@ vbox agent doctor
 vbox server start
 ```
 
-浏览器打开 <http://127.0.0.1:8765/>；API schema 在 `/openapi.json`，agent 工具在 `/api/v1/agent/tools`。如需外网监听，必须显式开启密码认证；JWT 为 HS256，登录后有效 30 天：
+浏览器打开 <http://127.0.0.1:8765/>；API schema 在 `/openapi.json`，agent 工具在 `/api/v1/agent/tools`。如需外网监听，必须显式开启密码认证；密码至少 12 个字符，JWT 为 HS256，登录后有效 30 天。生产环境同时设置独立的 `VBOX_JWT_SECRET`（至少 32 个字符）：
+
+未设置 `VBOX_JWT_SECRET` 时，vbox 会为本次进程生成临时签名密钥；服务重启会使旧登录失效，但不会从密码派生 JWT 密钥。
 
 ```sh
 vbox server status
@@ -167,17 +169,18 @@ vbox server stop
 底层前台模式仍可用 `vbox serve`，便于调试和查看实时日志；后台模式日志写入 vbox 数据目录的 `server.log`。
 
 ```sh
-VBOX_ADMIN_PASSWORD='change-me' vbox server start --bind 0.0.0.0:8765 --auth
+VBOX_ADMIN_PASSWORD='change-me-please' VBOX_JWT_SECRET='replace-with-a-long-random-secret' vbox server start --bind 0.0.0.0:8765 --auth --insecure-http
 ```
 
 PowerShell：
 
 ```powershell
-$env:VBOX_ADMIN_PASSWORD = 'change-me'
-vbox server start --bind 0.0.0.0:8765 --auth
+$env:VBOX_ADMIN_PASSWORD = 'change-me-please'
+$env:VBOX_JWT_SECRET = 'replace-with-a-long-random-secret'
+vbox server start --bind 0.0.0.0:8765 --auth --insecure-http
 ```
 
-`VBOX_JWT_SECRET` 可覆盖签名密钥。管理台/agent API 是运维入口，不应直接暴露到公网；外网场景还应配合防火墙、TLS 或反向代理。
+非 loopback 监听默认拒绝明文 HTTP；生产请放在 HTTPS 反向代理后。仅在受控内网临时使用明文时显式追加 `--insecure-http`。登录失败按来源每分钟最多 10 次；日志 API 最多返回末尾 4 MiB；管理台默认限制 64 个并发连接。管理台/agent API 是运维入口，不应直接暴露到公网；外网场景还应配合防火墙、TLS 或反向代理。
 
 ### proxysss 网关链路 / proxysss gateway
 

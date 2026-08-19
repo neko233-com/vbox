@@ -57,17 +57,12 @@ done
 
 [ -n "$prefix" ] || { echo 'error: HOME is not set; pass --prefix DIR' >&2; exit 1; }
 [ -f "$script_dir/Cargo.toml" ] || { echo "error: Cargo.toml not found in $script_dir" >&2; exit 1; }
-command -v cargo >/dev/null 2>&1 || {
-    echo 'error: cargo not found; install Rust from https://rustup.rs/' >&2
-    exit 1
-}
-
 if [ "$skip_build" -eq 0 ]; then
-    if [ -f "$script_dir/Cargo.lock" ]; then
-        (cd "$script_dir" && cargo build --release --manifest-path "$script_dir/Cargo.toml" --locked)
-    else
-        (cd "$script_dir" && cargo build --release --manifest-path "$script_dir/Cargo.toml")
-    fi
+    command -v cargo >/dev/null 2>&1 || {
+        echo 'error: cargo not found; install Rust from https://rustup.rs/' >&2
+        exit 1
+    }
+    (cd "$script_dir" && cargo build --release --locked --manifest-path "$script_dir/Cargo.toml")
 fi
 
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
@@ -85,9 +80,14 @@ destination=$bin_dir/vbox
 [ -f "$source" ] || { echo "error: build artifact not found: $source" >&2; exit 1; }
 
 mkdir -p "$bin_dir"
-cp "$source" "$destination"
-chmod 755 "$destination"
+temporary="$bin_dir/.vbox.$$.tmp"
+trap 'rm -f "$temporary"' EXIT HUP INT TERM
+cp "$source" "$temporary"
+chmod 755 "$temporary"
+mv -f "$temporary" "$destination"
+trap - EXIT HUP INT TERM
 echo "Installed vbox: $destination"
+"$destination" --version
 
 if [ "$no_path" -eq 0 ]; then
     case ":${PATH:-}:" in
