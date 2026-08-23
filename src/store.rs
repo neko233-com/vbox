@@ -3,7 +3,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tar::Archive;
 
@@ -25,6 +25,8 @@ pub struct ImageRecord {
     pub cmd: Vec<String>,
     pub env: Vec<String>,
     pub workdir: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
     pub layers: Vec<LayerRecord>,
     pub size: u64,
     pub image_dir: PathBuf,
@@ -52,12 +54,16 @@ pub struct ContainerRecord {
     pub command: Vec<String>,
     pub env: Vec<String>,
     pub workdir: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
     pub status: String,
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
     pub detach: bool,
     #[serde(default)]
     pub ports: Vec<PortMapping>,
+    #[serde(default)]
+    pub volumes: Vec<VolumeMapping>,
     #[serde(default)]
     pub proxy_pids: Vec<u32>,
     pub log_path: PathBuf,
@@ -68,6 +74,14 @@ pub struct ContainerRecord {
 pub struct PortMapping {
     pub host: u16,
     pub container: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeMapping {
+    pub host: String,
+    pub container: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl Store {
@@ -156,6 +170,99 @@ impl Store {
         Ok(rootfs)
     }
 
+    pub fn load_docker_archive(
+        &self,
+        archive: &Path,
+        requested_reference: Option<&str>,
+    ) -> Result<ImageRecord> {
+        let temp =
+            std::env::temp_dir().join(format!("vbox-load-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&temp)?;
+        let result = self.load_docker_archive_from_dir(&temp, archive, requested_reference);
+        let _ = fs::remove_dir_all(&temp);
+        result
+    }
+
+    fn load_docker_archive_from_dir(
+        &self,
+        temp: &Path,
+        archive: &Path,
+        requested_reference: Option<&str>,
+    ) -> Result<ImageRecord> {
+        extract_archive(archive, temp).context("extracting Docker image archive")?;
+        let manifest: Vec<DockerArchiveManifestEntry> =
+            serde_json::from_slice(&fs::read(temp.join("manifest.json"))?)
+                .context("parsing Docker image manifest")?;
+        let entry = select_archive_entry(&manifest, requested_reference)?;
+        let reference = normalize_reference(
+            requested_reference
+                .or_else(|| entry.repo_tags.first().map(String::as_str))
+                .context("Docker image archive has no repository tag; pass an explicit tag")?,
+        );
+        let config_path = safe_archive_path(temp, &entry.config)?;
+        let config_bytes = fs::read(&config_path)?;
+        let config: DockerArchiveConfig =
+            serde_json::from_slice(&config_bytes).context("parsing Docker image config")?;
+        let image_dir = self.images_dir.join(Store::image_key(&reference));
+        let staging_dir = self
+            .images_dir
+            .join(format!(".load-{}", uuid::Uuid::new_v4().simple()));
+        let result = (|| {
+            fs::create_dir_all(staging_dir.join("layers"))?;
+            let mut layers = Vec::new();
+            for (index, layer) in entry.layers.iter().enumerate() {
+                let source = safe_archive_path(temp, layer)?;
+                let blob = staging_dir
+                    .join("layers")
+                    .join(format!("{index}-layer.tar"));
+                let (digest, size) = copy_layer(&source, &blob)?;
+                layers.push(LayerRecord {
+                    digest,
+                    media_type: "application/vnd.docker.image.rootfs.diff.tar".into(),
+                    size,
+                    blob,
+                });
+            }
+            let size = layers.iter().map(|layer| layer.size).sum();
+            let mut record = ImageRecord {
+                reference,
+                digest: format!("sha256:{}", hex::encode(Sha256::digest(&config_bytes))),
+                os: config.os,
+                architecture: config.architecture,
+                config_digest: format!("sha256:{}", hex::encode(Sha256::digest(&config_bytes))),
+                entrypoint: config.config.entrypoint.unwrap_or_default(),
+                cmd: config.config.cmd.unwrap_or_default(),
+                env: config.config.env.unwrap_or_default(),
+                workdir: config.config.working_dir.filter(|value| !value.is_empty()),
+                user: config.config.user.filter(|value| !value.is_empty()),
+                layers,
+                size,
+                image_dir: staging_dir.clone(),
+            };
+            if !(cfg!(windows) && record.os == "linux") {
+                self.prepare_rootfs(&record)?;
+            }
+            if image_dir.exists() {
+                fs::remove_dir_all(&image_dir)?;
+            }
+            fs::rename(&staging_dir, &image_dir)?;
+            for layer in &mut record.layers {
+                let file_name = layer
+                    .blob
+                    .file_name()
+                    .context("staged image layer has no file name")?;
+                layer.blob = image_dir.join("layers").join(file_name);
+            }
+            record.image_dir = image_dir;
+            self.save_image(&record)?;
+            Ok(record)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        result
+    }
+
     pub fn container_log_path(&self, name: &str) -> PathBuf {
         self.containers_dir.join(format!("{}.log", safe_name(name)))
     }
@@ -212,8 +319,10 @@ impl ContainerRecord {
         command: Vec<String>,
         env: Vec<String>,
         workdir: Option<String>,
+        user: Option<String>,
         log_path: PathBuf,
         ports: Vec<PortMapping>,
+        volumes: Vec<VolumeMapping>,
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -226,11 +335,13 @@ impl ContainerRecord {
             command,
             env,
             workdir,
+            user,
             status: "created".into(),
             pid: None,
             exit_code: None,
             detach: false,
             ports,
+            volumes,
             proxy_pids: Vec::new(),
             log_path,
             created_at: now(),
@@ -285,6 +396,137 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerArchiveManifestEntry {
+    #[serde(rename = "Config")]
+    config: String,
+    #[serde(rename = "RepoTags", default)]
+    repo_tags: Vec<String>,
+    #[serde(rename = "Layers")]
+    layers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerArchiveConfig {
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    config: DockerArchiveConfigDetails,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DockerArchiveConfigDetails {
+    #[serde(rename = "Entrypoint")]
+    entrypoint: Option<Vec<String>>,
+    #[serde(rename = "Cmd")]
+    cmd: Option<Vec<String>>,
+    #[serde(rename = "Env")]
+    env: Option<Vec<String>>,
+    #[serde(rename = "WorkingDir")]
+    working_dir: Option<String>,
+    #[serde(rename = "User")]
+    user: Option<String>,
+}
+
+fn extract_archive(archive: &Path, destination: &Path) -> Result<()> {
+    let file = File::open(archive)?;
+    if is_gzip(archive)? {
+        extract_archive_entries(GzDecoder::new(file), destination)
+    } else {
+        extract_archive_entries(file, destination)
+    }
+}
+
+fn extract_archive_entries<R: Read>(reader: R, destination: &Path) -> Result<()> {
+    let mut archive = Archive::new(reader);
+    for item in archive.entries()? {
+        let mut entry = item?;
+        let relative = entry.path()?.into_owned();
+        validate_relative(&relative)?;
+        entry.unpack_in(destination)?;
+    }
+    Ok(())
+}
+
+fn safe_archive_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let relative = Path::new(relative);
+    validate_relative(relative)?;
+    Ok(root.join(relative))
+}
+
+fn select_archive_entry<'a>(
+    entries: &'a [DockerArchiveManifestEntry],
+    requested_reference: Option<&str>,
+) -> Result<&'a DockerArchiveManifestEntry> {
+    if let Some(requested) = requested_reference {
+        if let Some(entry) = entries.iter().find(|entry| {
+            entry
+                .repo_tags
+                .iter()
+                .any(|tag| normalize_reference(tag) == normalize_reference(requested))
+        }) {
+            return Ok(entry);
+        }
+        if entries.len() != 1 {
+            bail!("requested image tag is not present in the archive: {requested}");
+        }
+    }
+    entries
+        .first()
+        .context("Docker image archive has no manifest entries")
+}
+
+fn normalize_reference(input: &str) -> String {
+    let input = input.trim();
+    let (name, reference) = if let Some((name, digest)) = input.split_once('@') {
+        (name.to_owned(), digest.to_owned())
+    } else if let Some((name, tag)) = input.rsplit_once(':') {
+        if tag.contains('/') {
+            (input.to_owned(), "latest".into())
+        } else {
+            (name.to_owned(), tag.to_owned())
+        }
+    } else {
+        (input.to_owned(), "latest".into())
+    };
+    let mut parts = name.split('/');
+    let first = parts.next().unwrap_or_default();
+    let has_registry = first == "localhost" || first.contains('.') || first.contains(':');
+    let (registry, repository) = if has_registry {
+        (first.to_owned(), parts.collect::<Vec<_>>().join("/"))
+    } else if name.contains('/') {
+        ("docker.io".into(), name)
+    } else {
+        ("docker.io".into(), format!("library/{name}"))
+    };
+    if reference.starts_with("sha256:") {
+        format!("{registry}/{repository}@{reference}")
+    } else {
+        format!("{registry}/{repository}:{reference}")
+    }
+}
+
+fn copy_layer(source: &Path, destination: &Path) -> Result<(String, u64)> {
+    let mut input = File::open(source)?;
+    let mut output = File::create(destination)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+        size += count as u64;
+    }
+    output.flush()?;
+    Ok((format!("sha256:{}", hex::encode(hasher.finalize())), size))
 }
 
 fn extract_layer(path: &Path, media_type: &str, rootfs: &Path) -> Result<()> {
@@ -426,4 +668,115 @@ fn validate_relative(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+    use serde_json::json;
+    use std::fs::{self, File};
+    use std::path::PathBuf;
+    use tar::Builder;
+
+    fn test_store(root: PathBuf) -> Store {
+        Store {
+            images_dir: root.join("images"),
+            containers_dir: root.join("containers"),
+            root,
+        }
+    }
+
+    #[test]
+    fn loads_docker_save_archive() {
+        let root =
+            std::env::temp_dir().join(format!("vbox-store-test-{}", uuid::Uuid::new_v4().simple()));
+        let source = root.join("source");
+        fs::create_dir_all(source.join("layer1")).unwrap();
+        fs::create_dir_all(root.join("images")).unwrap();
+        fs::create_dir_all(root.join("containers")).unwrap();
+
+        let layer_path = source.join("layer1/layer.tar");
+        let mut layer = Builder::new(File::create(&layer_path).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_path("hello.txt").unwrap();
+        header.set_size(5);
+        header.set_mode(0o644);
+        header.set_cksum();
+        layer.append(&header, &b"hello"[..]).unwrap();
+        layer.finish().unwrap();
+
+        fs::write(
+            source.join("config.json"),
+            serde_json::to_vec(&json!({
+                "architecture": "amd64",
+                "os": "linux",
+                "config": {
+                    "Entrypoint": ["/bin/sh"],
+                    "Cmd": ["-c", "echo ok"],
+                    "Env": ["PATH=/bin"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            source.join("manifest.json"),
+            serde_json::to_vec(&json!([{
+                "Config": "config.json",
+                "RepoTags": ["demo/demo:latest"],
+                "Layers": ["layer1/layer.tar"]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let archive_path = root.join("image.tar");
+        let mut archive = Builder::new(File::create(&archive_path).unwrap());
+        archive
+            .append_path_with_name(source.join("manifest.json"), "manifest.json")
+            .unwrap();
+        archive
+            .append_path_with_name(source.join("config.json"), "config.json")
+            .unwrap();
+        archive
+            .append_path_with_name(source.join("layer1/layer.tar"), "layer1/layer.tar")
+            .unwrap();
+        archive.finish().unwrap();
+
+        let store = test_store(root.clone());
+        let record = store.load_docker_archive(&archive_path, None).unwrap();
+        assert_eq!(record.reference, "docker.io/demo/demo:latest");
+        assert_eq!(record.os, "linux");
+        assert_eq!(record.layers.len(), 1);
+        assert_eq!(record.size, record.layers[0].size);
+        assert!(record.layers[0].blob.exists());
+        assert!(store.find_image(&record.reference).unwrap().is_some());
+
+        fs::write(
+            source.join("manifest-broken.json"),
+            serde_json::to_vec(&json!([{
+                "Config": "config.json",
+                "RepoTags": ["demo/demo:latest"],
+                "Layers": ["missing/layer.tar"]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let broken_archive_path = root.join("broken-image.tar");
+        let mut broken_archive = Builder::new(File::create(&broken_archive_path).unwrap());
+        broken_archive
+            .append_path_with_name(source.join("manifest-broken.json"), "manifest.json")
+            .unwrap();
+        broken_archive
+            .append_path_with_name(source.join("config.json"), "config.json")
+            .unwrap();
+        broken_archive.finish().unwrap();
+        assert!(store
+            .load_docker_archive(&broken_archive_path, None)
+            .is_err());
+        let preserved = store.find_image(&record.reference).unwrap().unwrap();
+        assert!(preserved.layers[0].blob.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }

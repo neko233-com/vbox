@@ -1,86 +1,78 @@
 # vbox
 
-Rust 实现的 Docker-compatible MVP。面向本地开发、实验、教学；不是 Docker Engine 替代品。
+**A lightweight Docker Desktop alternative for local development.**
 
-Rust Docker-compatible MVP. Intended for local development, experiments, and learning; not a replacement for Docker Engine.
+vbox is a small, Rust-based, single-host OCI container runner and management UI. It is designed for developers who want to pull and run containers without installing a full desktop suite: fewer bundled features, no advertising, no account flow, and no always-on desktop application.
 
-## 项目定位 / Positioning
+The smaller scope and native process-based runtime are intended to reduce startup and resource overhead compared with a full desktop container stack. vbox is an early MVP, so benchmark results and compatibility are still evolving.
 
-“Docker-compatible”仅表示复用部分 Docker 风格的命令、镜像/容器概念或参数形状，具体以当前二进制的 `--help` 和源码实现为准。它不表示支持完整 Docker CLI、Docker API、OCI 生态或 Docker Desktop。
+[中文文档 / Chinese documentation](README.zh-CN.md)
 
-“Docker-compatible” means only that vbox may reuse selected Docker-like commands, image/container concepts, or argument shapes. Treat `--help` and the source implementation as the contract. It does not mean full Docker CLI, Docker API, OCI ecosystem, or Docker Desktop compatibility.
+## Why vbox?
 
-## 当前实现能力 / Current MVP capability
+- **Lightweight:** one native binary, with the browser UI and management API started only when needed.
+- **Performance-oriented:** local images and containers use a direct process runner instead of a large desktop application layer, targeting lower startup latency and resource usage for focused local workloads.
+- **Focused:** the project concentrates on pulling OCI images, running containers, and inspecting local state.
+- **Local-first:** data and management stay on the local machine by default; the management server binds to loopback by default.
+- **Docker-shaped, not Docker-compatible by default:** familiar command names are used where useful, but `vbox --help` and the source code define the actual contract.
 
-| 范围 / Area | 现状 / Current scope |
-| --- | --- |
-| 构建 / Build | Rust stable + Cargo 构建本地 release 二进制。 |
-| 安装 / Install | `install.ps1` 支持 Windows 用户目录安装；`install.sh` 支持 Linux/macOS 用户目录安装。 |
-| 镜像 / Images | 从 Docker Registry v2 / OCI registry 拉取 manifest、config、layer；校验 layer SHA-256，解压 tar/gzip/zstd，生成本地 rootfs。 |
-| CLI / CLI | `info`、`doctor`、`agent`、`serve`、`server start/stop/status`、`pull`、`images`、`rmi`、`create`、`run`、`ps`、`inspect`、`start`、`stop`、`exec`、`logs`、`rm`。 |
-| 运行时 / Runtime | 单机、本地原生进程 runner；Windows 原生进程走 Windows，Linux 镜像自动使用 vbox 管理的轻量 WSL2 Alpine runtime。 |
-| 兼容性 / Compatibility | 仅覆盖上述 Docker-like 子集；参数、错误码、输出格式、镜像格式不承诺完全一致。 |
-| 安全边界 / Security boundary | 无 namespaces/cgroups/seccomp 等强隔离；不要运行不可信镜像、脚本或用户输入。 |
+## Current status
 
-安装脚本默认检测并请求安装 WSL2；首次运行 Linux 镜像时只导入约 4 MB 的 vbox-managed Alpine runtime，不安装 Docker Desktop，不使用 `docker-desktop` distro。运行时能力随版本演进；先执行 `vbox --help`，不要依据 Docker 命令名推断 vbox 已支持同等行为。
+vbox is an active MVP for local development, experiments, and learning. It is suitable for trying OCI images and building local workflows. It is not yet a drop-in replacement for the complete Docker CLI/API, Docker Compose, or production container platforms.
 
-The installer checks and requests WSL2 by default. On the first Linux-image run, vbox imports only its small managed Alpine runtime; it does not install Docker Desktop or use the `docker-desktop` distro. Runtime features evolve with the source. Run `vbox --help` first; a Docker-shaped command name does not imply identical behavior.
+## Features
 
-## 安装 / Installation
+- Pull images from Docker Registry v2 and OCI registries.
+- Download and verify image manifests, configs, and layers with SHA-256 digests.
+- Extract tar layers compressed with gzip or zstd into a local root filesystem.
+- Create, run, inspect, start, stop, exec into, view logs for, and remove containers.
+- Publish host ports with `HOST:CONTAINER` mappings.
+- Bind persistent host directories with `HOST:CONTAINER[:ro]` volume mappings.
+- Set container environment variables and override the image entrypoint.
+- Run Windows-native processes on Windows.
+- Run Linux images on Windows through a separate, vbox-managed WSL2 runtime.
+- Run matching Linux images on Linux through the host's native process/chroot path.
+- Expose a local browser management UI, HTTP API, OpenAPI schema, and agent tool schema.
+- Provide JSON diagnostics for scripts and AI/agent integrations.
 
-### 前置条件 / Prerequisites
+## Requirements
 
 - Rust stable and Cargo: <https://rustup.rs/>
-- Windows: PowerShell 5.1+ or PowerShell 7. 管理员权限通常不需要 / Administrator rights are normally not required.
-- Linux/macOS: POSIX shell and `cp`/`mkdir`/`chmod`.
+- Windows: PowerShell 5.1+ or PowerShell 7. Linux image execution requires WSL2.
+- Linux/macOS: a POSIX shell plus `cp`, `mkdir`, and `chmod`.
 
-安装脚本从仓库根目录构建 `cargo build --release`，然后安装 `target/release/vbox`（Windows 为 `target/release/vbox.exe`）。仓库根目录必须包含 `Cargo.toml`，并生成名为 `vbox` 的可执行目标。
+## Installation
 
-Scripts build with `cargo build --release`, then install `target/release/vbox` (`target/release/vbox.exe` on Windows). Repository root must contain `Cargo.toml` and produce an executable target named `vbox`.
+The installers build vbox from the current checkout. They do not download remote release artifacts or install Docker Desktop.
 
-### Windows（重点） / Windows (重点)
+### Windows
 
-在仓库根目录打开 PowerShell：
-
-From repository root, open PowerShell:
+From the repository root, open PowerShell and run:
 
 ```powershell
-# 仅当前 PowerShell 进程放宽脚本执行策略（如组织策略允许）
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\install.ps1
 ```
 
-默认安装到 `$env:LOCALAPPDATA\vbox\bin`，并写入当前用户的 PATH；不要求管理员权限。安装完成后打开新的 PowerShell/终端窗口，再执行：
-
-Default destination is `$env:LOCALAPPDATA\vbox\bin`; the installer adds it to the current user's PATH and normally needs no administrator rights. Open a new PowerShell/terminal after installation:
+The default destination is `$env:LOCALAPPDATA\vbox\bin`. The installer adds it to the current user's `PATH`; administrator rights are normally not required for the vbox installation itself. Open a new terminal after installation:
 
 ```powershell
 vbox --help
 vbox --version
 ```
 
-自定义目录或不修改 PATH：
-
-Custom destination or no PATH update:
+Useful options:
 
 ```powershell
 .\install.ps1 -InstallDir 'D:\Tools\vbox\bin'
 .\install.ps1 -NoPathUpdate
+.\install.ps1 -SkipBuild
+.\install.ps1 -SkipWslSetup
 ```
 
-如果当前窗口仍提示“找不到 vbox”，使用新窗口，或直接调用完整路径：
+When WSL2 is not ready, `install.ps1` requests the standard Windows WSL installation and Windows may ask for a reboot. Use `-SkipWslSetup` to skip that check. The first Linux-image run imports the small managed `vbox-runtime` distro; it does not use the `docker-desktop` distro.
 
-If the current window still says that `vbox` is not recognized, use a new window or call the full path:
-
-```powershell
-& "$env:LOCALAPPDATA\vbox\bin\vbox.exe" --help
-```
-
-`install.ps1` 默认会调用标准 `wsl.exe --install --no-distribution`（需要时弹出管理员确认）。若 Windows 要求重启，重启后再次运行脚本。可用 `-SkipWslSetup` 跳过。之后 vbox 首次运行 Linux 镜像时自动导入独立的 `vbox-runtime` WSL2 distro；Windows 原生镜像/进程不经过 WSL2。
-
-`install.ps1` calls the standard `wsl.exe --install --no-distribution` when WSL2 is not ready (administrator confirmation may appear). Reboot if Windows asks, then rerun it. Use `-SkipWslSetup` to skip. vbox imports its isolated `vbox-runtime` WSL2 distro on the first Linux-image run; Windows-native images/processes do not use WSL2.
-
-### Linux / macOS
+### Linux and macOS
 
 ```sh
 chmod +x ./install.sh
@@ -89,22 +81,16 @@ export PATH="$HOME/.local/bin:$PATH"
 vbox --help
 ```
 
-自定义前缀或复用已有 release 构建：
-
-Custom prefix or reuse an existing release build:
+Install into a custom prefix or reuse an existing release build:
 
 ```sh
 ./install.sh --prefix "$HOME/.local"
 ./install.sh --skip-build --prefix "$HOME/.local"
 ```
 
-脚本不会修改父 shell 的 PATH；请将 `$HOME/.local/bin` 加入 shell 配置文件，或每次按上例导出。`VBOX_INSTALL_PREFIX` 也可设置默认前缀。
+The script cannot change the parent shell's `PATH`. Add `$HOME/.local/bin` to your shell profile if you want the command available in every new terminal. `VBOX_INSTALL_PREFIX` can set the default prefix.
 
-The script cannot modify its parent shell's PATH. Add `$HOME/.local/bin` to your shell profile or export it as above. `VBOX_INSTALL_PREFIX` can set the default prefix.
-
-## 命令示例 / Command examples
-
-先查看当前版本实际暴露的命令：
+## Quick start
 
 Inspect the commands exposed by the current build first:
 
@@ -114,34 +100,116 @@ vbox --version
 vbox <subcommand> --help
 ```
 
-当前 CLI 已实现以下 Docker-like MVP 工作流：拉取镜像、查看/删除镜像、创建/运行/查看/启动/停止/执行/查看日志/删除容器、查看本地信息、agent schema、HTTP 管理台。
-
-Current CLI implements the following Docker-like MVP workflow: pull, inspect/list/remove images; create/run/list/start/stop/exec/log/remove containers; local diagnostics; an agent schema; and a local HTTP management API.
+Pull and run an image:
 
 ```sh
-# 拉取镜像 / Pull an image
 vbox pull alpine:latest
+vbox run alpine:latest echo "hello from vbox"
+```
 
-# 运行镜像 / Run an image
-vbox run IMAGE [COMMAND ...]
+When a registry is unavailable, import a Docker `save` archive directly:
 
-# 查看容器 / List containers
-vbox ps
-vbox ps --all
+```powershell
+vbox load --input .\gitsss-image.tar
+vbox run --volume 'C:\gitsss-data:/data' gitsss/gitsss:latest
+```
 
-# 查看本地镜像 / List local images
-vbox images
+For a private registry, vbox reads `VBOX_REGISTRY_USERNAME` and
+`VBOX_REGISTRY_PASSWORD`, or the matching `auths` entry in
+`$HOME/.docker/config.json`. Docker credential helpers are not invoked.
 
-# 后台运行、查看日志、停止、删除 / Run detached, inspect logs, stop, remove
+Run a named container in the background, inspect it, and clean it up:
+
+```sh
 vbox run --detach --name demo alpine:latest
+vbox ps
+vbox inspect demo
 vbox logs demo
 vbox stop demo
 vbox rm demo
 ```
 
-### AI/agent 与 HTTP 管理台 / AI-agent and HTTP management
+List or remove local images:
 
-CLI 是一级入口，agent 不需要解析人类表格：
+```sh
+vbox images
+vbox rmi alpine:latest
+```
+
+Run with an environment variable and a published port:
+
+```sh
+vbox run --detach \
+  --name web \
+  --env APP_ENV=local \
+  --publish 8080:80 \
+  nginx:latest
+```
+
+On PowerShell, use the same command on one line or PowerShell's backtick for line continuation.
+
+Bind a persistent host directory into a Linux container:
+
+```powershell
+vbox run --detach --name gitsss `
+  --volume 'C:\gitsss-data:/data' `
+  --publish 3000:3000 `
+  --entrypoint /usr/local/bin/gitsss `
+  gitsss/gitsss:latest web --port 3000
+```
+
+On Windows, Linux containers use the managed `vbox-runtime` WSL2 distro. The
+volume source is converted to its WSL-mounted host path, bind-mounted into the
+container root, and unmounted when the process exits. `:ro` remounts the bind
+mount read-only.
+
+## GitSSS integration
+
+The GitSSS repository uses this project as its Docker-free local validation
+provider. From `C:\Users\14170\Desktop\Code\neko233-Projects\gitsss`, run
+`tools\vbox\gitsss.ps1` to check, pull, install, verify, inspect logs, stop,
+or remove a GitSSS container. The helper identifies this provider as
+`github.com/neko233-com/vbox` and stores GitSSS data in a host directory so
+restarts do not reset the application state.
+
+## Browser UI and local API
+
+Start the optional management server:
+
+```sh
+vbox server start
+```
+
+Open <http://127.0.0.1:8765/> in a browser. The server provides the local UI, container/image operations, logs, diagnostics, and agent-oriented endpoints:
+
+- OpenAPI schema: <http://127.0.0.1:8765/openapi.json>
+- Agent tools: <http://127.0.0.1:8765/api/v1/agent/tools>
+- Health check: <http://127.0.0.1:8765/api/v1/health>
+
+Manage the background server with:
+
+```sh
+vbox server status
+vbox server stop
+```
+
+The default loopback server does not require a password. To listen on a non-loopback address, authentication is required:
+
+```sh
+VBOX_ADMIN_PASSWORD='change-me' \
+  vbox server start --bind 0.0.0.0:8765 --auth
+```
+
+PowerShell:
+
+```powershell
+$env:VBOX_ADMIN_PASSWORD = 'change-me'
+vbox server start --bind 0.0.0.0:8765 --auth
+```
+
+`VBOX_JWT_SECRET` can override the JWT signing secret. The management API is an operational interface; do not expose it directly to the public internet. Use a firewall and, where appropriate, TLS or a reverse proxy.
+
+For machine-readable diagnostics:
 
 ```sh
 vbox doctor --json
@@ -149,84 +217,40 @@ vbox agent schema
 vbox agent doctor
 ```
 
-默认管理台只监听 `127.0.0.1:8765`，默认不需要密码：
+## Runtime and platform notes
 
-浏览器管理台采用 Docker Desktop 风格：顶部搜索栏、运行时侧栏、Containers/Images/Logs 页面、容器表格、镜像操作、Walkthrough 和 Agent API 入口；点击 `Run container` 即可从页面启动 OCI 容器。
+The current runtime is intentionally small and platform-specific:
 
-```sh
-vbox server start
-```
+| Platform | Current behavior |
+| --- | --- |
+| Windows + Windows image | Runs a Windows-native process without WSL2. |
+| Windows + Linux image | Uses the managed `vbox-runtime` WSL2 distro. |
+| Linux + matching Linux image | Uses the native process path and `chroot` where permissions allow. |
+| macOS + Linux image | Linux ELF images are not currently executed. |
 
-浏览器打开 <http://127.0.0.1:8765/>；API schema 在 `/openapi.json`，agent 工具在 `/api/v1/agent/tools`。如需外网监听，必须显式开启密码认证；JWT 为 HS256，登录后有效 30 天：
+On Windows, port publishing for Linux images uses a small host-side proxy to connect the Windows host to the WSL2 runtime. The runtime and command behavior can change as the MVP develops; use `vbox doctor` and the current `--help` output as the source of truth.
 
-```sh
-vbox server status
-vbox server stop
-```
+## Compatibility boundaries
 
-底层前台模式仍可用 `vbox serve`，便于调试和查看实时日志；后台模式日志写入 vbox 数据目录的 `server.log`。
+vbox uses selected Docker-like names and OCI image concepts. It does not promise:
 
-```sh
-VBOX_ADMIN_PASSWORD='change-me' vbox server start --bind 0.0.0.0:8765 --auth
-```
+- Full Docker CLI or Docker API compatibility.
+- Docker Compose, Swarm, Kubernetes, or Docker Desktop compatibility.
+- Complete OCI/Docker image behavior, including every media type, cache mode, credential-helper flow, signing, or supply-chain verification feature. Basic credentials from the documented environment variables or Docker config are supported.
+- Docker-equivalent networking, DNS, resource limits, health checks, rootless behavior, or logging semantics. Volume mappings are supported for the documented host-path bind case, not as a full Docker volume-driver API.
+- Linux namespace, cgroup, seccomp, AppArmor, capability, user, or filesystem isolation semantics.
+- That an image will run unchanged across operating systems.
+- `docker build` or Dockerfile builds in the current version. `vbox pull` expects an image already available in a registry.
 
-PowerShell：
+Use `vbox <subcommand> --help` before relying on a command in automation.
 
-```powershell
-$env:VBOX_ADMIN_PASSWORD = 'change-me'
-vbox server start --bind 0.0.0.0:8765 --auth
-```
+## Security note
 
-`VBOX_JWT_SECRET` 可覆盖签名密钥。管理台/agent API 是运维入口，不应直接暴露到公网；外网场景还应配合防火墙、TLS 或反向代理。
+vbox is not a security sandbox. Do not use the current MVP for untrusted code, production multi-tenancy, or workloads that require strong host-isolation guarantees unless you have audited the implementation for your environment. Host paths, environment variables, child-process permissions, and network access may expose the host.
 
-### proxysss 网关链路 / proxysss gateway
+The management API defaults to loopback and refuses unauthenticated non-loopback binds. If you enable external access, set a strong password, protect the endpoint with network controls, and review the generated API exposure.
 
-Windows 端口发布会把 host port 转发到 `vbox-runtime` 的 WSL2 eth0 地址，不会误连宿主机已有的 80 端口。因此 proxysss 可把 vbox 容器当普通 upstream：
-
-```powershell
-$env:VBOX_DATA_ROOT = "$PWD\_verify"
-vbox run --detach --name nginx --publish 18082:80 nginx:latest
-# proxysss upstream: http://127.0.0.1:18082
-curl.exe -I http://127.0.0.1:18082/
-vbox stop nginx
-vbox rm nginx
-```
-
-proxysss 默认 SSRF 防护可能拒绝 loopback upstream；本机验证需按 proxysss 文档显式配置测试策略，生产环境不要随意关闭。用 `_verify` 作为 `VBOX_DATA_ROOT` 可让测试数据集中在仓库目录，验证结束后删除该目录。
-
-当前版本不提供 `docker build` 等 Dockerfile 构建命令；`vbox pull` 需要 registry 中已有镜像。示例中的 `IMAGE`、选项名不代表 Docker 端到端兼容；以 `vbox <subcommand> --help` 为准。
-
-This version does not provide `docker build` or other Dockerfile build commands; `vbox pull` expects an image already present in a registry. The `IMAGE` and option names above do not promise end-to-end Docker compatibility. Use `vbox <subcommand> --help` as the source of truth.
-
-## 明确边界 / Explicit boundaries
-
-当前 vbox 是单机 MVP，不等价于 Docker 全生态：
-
-Current vbox is a single-host MVP and is not equivalent to the Docker ecosystem:
-
-- 不承诺完整 Docker CLI/API、Compose、Swarm、Kubernetes、Docker Desktop、registry 登录/凭据流程。
-- 不承诺完整 OCI/Docker 镜像格式、layer/cache、私有 registry、签名/供应链验证。
-- 不承诺 Docker 的网络、DNS、端口发布、卷/挂载、资源限制、日志、健康检查、rootless 行为。
-- 不承诺 Linux namespaces、cgroups、seccomp、AppArmor、Capabilities、用户/文件系统隔离等安全语义。
-- 不承诺跨平台镜像可直接运行；Windows 原生进程和 Linux 容器是不同运行时问题。
-
-- No promise of full Docker CLI/API, Compose, Swarm, Kubernetes, Docker Desktop, or registry login/credential flows.
-- No promise of complete OCI/Docker image formats, layers/cache, private registries, signing, or supply-chain verification.
-- No promise of Docker-equivalent networking, DNS, port publishing, volumes/mounts, resource limits, logs, health checks, or rootless behavior.
-- No promise of Linux namespace, cgroup, seccomp, AppArmor, capability, user, or filesystem isolation semantics.
-- No promise that an image runs unchanged across platforms; Windows-native processes and Linux containers are different runtime problems.
-
-Linux host + Linux image 运行目前依赖宿主机 `chroot` 和相应权限；Windows Linux image 使用自动管理的 WSL2 runtime；macOS 当前不执行 Linux ELF 镜像。Windows 原生进程路径不依赖 WSL2。
-
-Linux host + Linux image currently uses host `chroot` and suitable permissions; Windows Linux images use the managed WSL2 runtime; macOS does not currently execute Linux ELF images. Windows-native processes do not depend on WSL2.
-
-安全提示 / Security note: vbox 不是安全沙箱。除非你已审计当前版本的隔离实现，否则不要把它用于不可信代码、生产多租户或需要宿主机安全保证的场景。主机路径挂载、环境变量、子进程权限、网络访问均应视为潜在宿主机暴露面。
-
-vbox is not a security sandbox. Unless you have audited the current isolation implementation, do not use it for untrusted code, production multi-tenancy, or workloads requiring host-security guarantees. Host mounts, environment variables, child-process permissions, and network access may expose the host.
-
-## 构建与发布 / Build and release
-
-本地验证 / Local verification:
+## Build and verify
 
 ```sh
 cargo fmt --check
@@ -235,7 +259,7 @@ cargo build --release
 ./target/release/vbox --help
 ```
 
-Windows 对应 / Windows equivalent:
+Windows:
 
 ```powershell
 cargo fmt --check
@@ -244,38 +268,22 @@ cargo build --release
 .\target\release\vbox.exe --help
 ```
 
-发布建议流程 / Recommended release flow:
+## Uninstall
 
-1. 更新版本号，确认 `cargo fmt --check`、`cargo test`、`cargo build --release` 通过。
-2. 在干净 checkout 上构建 Linux、macOS、Windows 目标；按目标平台打包 `vbox`/`vbox.exe`。
-3. 为每个 artifact 生成 SHA-256 校验值，必要时签名；同时发布版本说明和兼容性边界。
-4. 创建并推送版本 tag，例如 `v0.1.0`，将二进制、校验文件、README、许可证放入 release。
-5. 发布后用干净环境执行 `vbox --version`、`vbox --help` 和最小 smoke test。
+The installers intentionally do not provide an automatic uninstall command. Remove the binary from the install directory and remove that directory from the current user's `PATH` if it was added by the installer.
 
-1. Bump the version and pass `cargo fmt --check`, `cargo test`, and `cargo build --release`.
-2. Build on clean checkouts for Linux, macOS, and Windows; package `vbox`/`vbox.exe` per target.
-3. Generate SHA-256 checksums for every artifact and sign when required; publish release notes and compatibility boundaries.
-4. Create and push a version tag such as `v0.1.0`; attach binaries, checksums, README, and license.
-5. After publishing, run `vbox --version`, `vbox --help`, and a minimal smoke test in a clean environment.
-
-安装脚本面向“从源码 checkout 安装”。它不下载远端 release，也不替代 CI/CD；如需 release 安装器，应另行提供按平台校验 checksum/签名的下载流程。
-
-Installers are for installing from a source checkout. They do not download remote releases or replace CI/CD. A release installer should be a separate, platform-aware flow that verifies checksums/signatures.
-
-## 卸载 / Uninstall
-
-脚本当前不执行卸载，以避免误删用户目录。手动删除安装目录中的二进制，并从用户 PATH 中移除对应目录：
-
-The scripts do not uninstall, avoiding accidental deletion of user directories. Remove the binary from the install directory and remove that directory from the user PATH:
+Windows:
 
 ```powershell
 Remove-Item "$env:LOCALAPPDATA\vbox\bin\vbox.exe"
 ```
 
+Linux/macOS:
+
 ```sh
 rm "$HOME/.local/bin/vbox"
 ```
 
-## License / 许可证
+## License
 
-以仓库许可证文件为准。 / See the repository license file.
+See [LICENSE](LICENSE).

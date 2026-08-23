@@ -1,13 +1,16 @@
 use crate::store::{ImageRecord, LayerRecord, Store};
 use anyhow::{bail, Context, Result};
+use base64::Engine;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
 
@@ -70,16 +73,21 @@ impl ImageReference {
 pub struct RegistryClient {
     registry: String,
     client: Client,
+    auth: Option<RegistryAuth>,
 }
 
 impl RegistryClient {
     pub fn new(registry: String) -> Self {
+        let auth = load_registry_auth(&registry);
         Self {
             registry,
             client: Client::builder()
                 .user_agent(concat!("vbox/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(45))
+                .timeout(Duration::from_secs(30 * 60))
                 .build()
                 .expect("valid reqwest client"),
+            auth,
         }
     }
 
@@ -159,6 +167,7 @@ impl RegistryClient {
             cmd: config.config.cmd.unwrap_or_default(),
             env: config.config.env.unwrap_or_default(),
             workdir: config.config.working_dir,
+            user: config.config.user,
             layers,
             size,
             image_dir,
@@ -239,6 +248,7 @@ impl RegistryClient {
 
     fn request(&self, url: &str, accept: Option<&str>) -> Result<Response> {
         let mut request = self.client.get(url);
+        request = self.apply_auth(request);
         if let Some(value) = accept {
             request = request.header(ACCEPT, value);
         }
@@ -306,17 +316,34 @@ impl RegistryClient {
         if let Some(scope) = scope {
             query.push(("scope", scope));
         }
-        let response: TokenResponse = self
-            .client
-            .get(realm)
-            .query(&query)
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let mut request = self.client.get(realm).query(&query);
+        if let Some(auth) = &self.auth {
+            if let Some((username, password)) = &auth.basic {
+                request = request.basic_auth(username, Some(password));
+            }
+        }
+        let response: TokenResponse = request.send()?.error_for_status()?.json()?;
         response
             .token
             .or(response.access_token)
             .context("token response has no token")
+    }
+
+    fn apply_auth(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        match &self.auth {
+            Some(RegistryAuth {
+                basic: Some((username, password)),
+                ..
+            }) => request.basic_auth(username, Some(password)),
+            Some(RegistryAuth {
+                identity_token: Some(token),
+                ..
+            }) => request.header(AUTHORIZATION, format!("Bearer {token}")),
+            _ => request,
+        }
     }
 
     fn base_url(&self) -> String {
@@ -332,6 +359,74 @@ impl RegistryClient {
     fn base_url_for(&self, repository: &str) -> String {
         format!("{}/v2/{}", self.base_url(), repository)
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RegistryAuth {
+    basic: Option<(String, String)>,
+    identity_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerConfig {
+    #[serde(default)]
+    auths: HashMap<String, DockerAuthEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerAuthEntry {
+    auth: Option<String>,
+    identitytoken: Option<String>,
+}
+
+fn load_registry_auth(registry: &str) -> Option<RegistryAuth> {
+    if let (Ok(username), Ok(password)) = (
+        std::env::var("VBOX_REGISTRY_USERNAME"),
+        std::env::var("VBOX_REGISTRY_PASSWORD"),
+    ) {
+        return Some(RegistryAuth {
+            basic: Some((username, password)),
+            identity_token: None,
+        });
+    }
+
+    let config_path = dirs::home_dir()?.join(".docker").join("config.json");
+    let bytes = fs::read(config_path).ok()?;
+    let config: DockerConfig = serde_json::from_slice(&bytes).ok()?;
+    config
+        .auths
+        .into_iter()
+        .find(|(key, _)| registry_matches(key, registry))
+        .and_then(|(_, entry)| {
+            if let Some(encoded) = entry.auth {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()?;
+                let value = String::from_utf8(decoded).ok()?;
+                let (username, password) = value.split_once(':')?;
+                return Some(RegistryAuth {
+                    basic: Some((username.to_owned(), password.to_owned())),
+                    identity_token: None,
+                });
+            }
+            entry.identitytoken.map(|token| RegistryAuth {
+                basic: None,
+                identity_token: Some(token),
+            })
+        })
+}
+
+fn registry_matches(config_key: &str, registry: &str) -> bool {
+    let host = config_key
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    host == registry
+        || (registry == "docker.io"
+            && ["index.docker.io", "registry-1.docker.io"].contains(&host.as_str()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -354,6 +449,8 @@ struct ImageConfigDetails {
     env: Option<Vec<String>>,
     #[serde(rename = "WorkingDir")]
     working_dir: Option<String>,
+    #[serde(rename = "User")]
+    user: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,7 +480,7 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ImageReference;
+    use super::{registry_matches, ImageReference};
 
     #[test]
     fn parses_docker_hub_short_name() {
@@ -399,5 +496,12 @@ mod tests {
         assert_eq!(value.registry, "localhost:5000");
         assert_eq!(value.repository, "team/app");
         assert_eq!(value.reference, "v1");
+    }
+
+    #[test]
+    fn matches_docker_config_registry_aliases() {
+        assert!(registry_matches("https://index.docker.io/v1/", "docker.io"));
+        assert!(registry_matches("registry-1.docker.io", "docker.io"));
+        assert!(!registry_matches("ghcr.io", "docker.io"));
     }
 }

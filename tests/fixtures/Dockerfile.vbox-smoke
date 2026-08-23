@@ -1,0 +1,7 @@
+FROM alpine:latest
+ENV MESSAGE=dockerfile-ok
+WORKDIR /app
+COPY README.md /app/README.md
+RUN printf '%s\n' "$MESSAGE" > /app/build.txt
+ENTRYPOINT ["/bin/sh"]
+CMD ["-c", "cat /app/build.txt"]

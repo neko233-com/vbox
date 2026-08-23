@@ -1,4 +1,6 @@
+mod builder;
 mod control;
+mod dockerfile;
 mod registry;
 mod runtime;
 mod store;
@@ -9,9 +11,10 @@ use registry::{ImageReference, RegistryClient};
 use runtime::{ContainerSpec, Runtime};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::Duration;
-use store::{ContainerRecord, ImageRecord, PortMapping, Store};
+use store::{ContainerRecord, ImageRecord, PortMapping, Store, VolumeMapping};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,6 +42,12 @@ enum Command {
         /// Bind address. Loopback is the safe default.
         #[arg(long, default_value = "127.0.0.1:8765")]
         bind: String,
+        /// Expose the Docker Engine-compatible API.
+        #[arg(long)]
+        docker_api: bool,
+        /// Bind address for the Docker Engine-compatible API.
+        #[arg(long, default_value = "127.0.0.1:2375")]
+        docker_api_bind: String,
         /// Require password login and issue one-month HS256 JWTs.
         #[arg(long)]
         auth: bool,
@@ -61,6 +70,30 @@ enum Command {
     },
     /// Pull an image from any Docker Registry v2 / OCI registry.
     Pull { image: String },
+    /// Load a Docker `save` archive without Docker.
+    Load {
+        /// Docker image archive (`.tar` or `.tar.gz`).
+        #[arg(short = 'i', long = "input")]
+        archive: PathBuf,
+        /// Override the image tag stored in the archive.
+        #[arg(short = 't', long = "tag")]
+        tag: Option<String>,
+    },
+    /// Build a Dockerfile without Docker.
+    Build {
+        /// Build context directory.
+        #[arg(default_value = ".")]
+        context: PathBuf,
+        /// Dockerfile path relative to the context.
+        #[arg(short = 'f', long = "file", default_value = "Dockerfile")]
+        file: PathBuf,
+        /// Image tag to create.
+        #[arg(short = 't', long = "tag")]
+        tag: String,
+        /// Set a Dockerfile build argument.
+        #[arg(long = "build-arg", value_name = "KEY=VALUE")]
+        build_arg: Vec<String>,
+    },
     /// List local images.
     Images,
     /// Remove a local image.
@@ -115,12 +148,21 @@ struct ContainerArgs {
     /// Set environment variable (KEY=VALUE).
     #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
     env: Vec<String>,
+    /// Set the working directory inside the container.
+    #[arg(short = 'w', long = "workdir")]
+    workdir: Option<String>,
     /// Publish host port to container port (HOST:CONTAINER).
     #[arg(short = 'p', long = "publish", value_name = "HOST:CONTAINER")]
     publish: Vec<String>,
+    /// Bind a host directory into the container (HOST:CONTAINER[:ro]).
+    #[arg(short = 'v', long = "volume", value_name = "HOST:CONTAINER[:ro]")]
+    volume: Vec<String>,
     /// Override image entrypoint.
     #[arg(long)]
     entrypoint: Option<String>,
+    /// Set the user used to run the container (USER, UID, or UID:GID).
+    #[arg(short = 'u', long = "user")]
+    user: Option<String>,
     /// Image reference, e.g. alpine:latest.
     image: String,
     /// Command and arguments after image.
@@ -150,6 +192,12 @@ enum ServerCommand {
         /// Bind address. Loopback is the safe default.
         #[arg(long, default_value = "127.0.0.1:8765")]
         bind: String,
+        /// Expose the Docker Engine-compatible API.
+        #[arg(long)]
+        docker_api: bool,
+        /// Bind address for the Docker Engine-compatible API.
+        #[arg(long, default_value = "127.0.0.1:2375")]
+        docker_api_bind: String,
         /// Require password login and issue one-month HS256 JWTs.
         #[arg(long)]
         auth: bool,
@@ -175,17 +223,36 @@ fn run() -> Result<()> {
         Command::Doctor { json } => doctor(&store, json),
         Command::Serve {
             bind,
+            docker_api,
+            docker_api_bind,
             auth,
             password,
             jwt_secret,
-        } => control::serve(store, &bind, auth, password, jwt_secret),
+        } => control::serve(
+            store,
+            &bind,
+            docker_api.then_some(docker_api_bind.as_str()),
+            auth,
+            password,
+            jwt_secret,
+        ),
         Command::Server { command } => match command {
             ServerCommand::Start {
                 bind,
+                docker_api,
+                docker_api_bind,
                 auth,
                 password,
                 jwt_secret,
-            } => server_start(&store, &bind, auth, password, jwt_secret),
+            } => server_start(
+                &store,
+                &bind,
+                docker_api,
+                &docker_api_bind,
+                auth,
+                password,
+                jwt_secret,
+            ),
             ServerCommand::Stop => server_stop(&store),
             ServerCommand::Status => server_status(&store),
         },
@@ -200,6 +267,13 @@ fn run() -> Result<()> {
             AgentCommand::Doctor => doctor(&store, true),
         },
         Command::Pull { image } => pull(&store, &image),
+        Command::Load { archive, tag } => load_image(&store, &archive, tag.as_deref()),
+        Command::Build {
+            context,
+            file,
+            tag,
+            build_arg,
+        } => build_image(&store, &context, &file, &tag, &build_arg),
         Command::Images => list_images(&store),
         Command::Rmi { image } => remove_image(&store, &image),
         Command::Create(args) => create_container(&store, args, false).map(|record| {
@@ -242,6 +316,8 @@ fn read_server_pid(store: &Store) -> Result<Option<u32>> {
 fn server_start(
     store: &Store,
     bind: &str,
+    docker_api: bool,
+    docker_api_bind: &str,
     auth: bool,
     password: Option<String>,
     jwt_secret: Option<String>,
@@ -267,6 +343,12 @@ fn server_start(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_copy))
         .stderr(Stdio::from(log));
+    if docker_api {
+        command
+            .arg("--docker-api")
+            .arg("--docker-api-bind")
+            .arg(docker_api_bind);
+    }
     if auth {
         command.arg("--auth");
     }
@@ -474,9 +556,16 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
         .iter()
         .map(|value| parse_port_mapping(value))
         .collect::<Result<Vec<_>>>()?;
+    let volumes = args
+        .volume
+        .iter()
+        .map(|value| parse_volume_mapping(value))
+        .collect::<Result<Vec<_>>>()?;
     let log_path = store.container_log_path(&name);
     let mut env = image.env.clone();
     env.extend(args.env);
+    let workdir = args.workdir.or(image.workdir.clone());
+    let user = args.user.or(image.user.clone());
     let mut record = ContainerRecord::new(
         &name,
         image.reference.clone(),
@@ -486,9 +575,11 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
         rootfs,
         command,
         env,
-        image.workdir.clone(),
+        workdir,
+        user,
         log_path,
         ports,
+        volumes,
     );
     record.detach = args.detach;
     store.save_container(&record)?;
@@ -659,6 +750,62 @@ fn parse_port_mapping(value: &str) -> Result<PortMapping> {
     Ok(PortMapping { host, container })
 }
 
+fn load_image(store: &Store, archive: &PathBuf, tag: Option<&str>) -> Result<()> {
+    let record = store.load_docker_archive(archive, tag)?;
+    println!(
+        "Loaded {} ({}) with {} layer(s)",
+        record.reference,
+        record.digest,
+        record.layers.len()
+    );
+    Ok(())
+}
+
+fn build_image(
+    store: &Store,
+    context: &PathBuf,
+    dockerfile: &PathBuf,
+    tag: &str,
+    build_args: &[String],
+) -> Result<()> {
+    let file = if dockerfile.is_absolute() {
+        dockerfile.clone()
+    } else {
+        context.join(dockerfile)
+    };
+    let record = builder::build(store, context, &file, tag, build_args)?;
+    println!("Built {} ({})", record.reference, record.digest);
+    println!("Layers: {}", record.layers.len());
+    Ok(())
+}
+
+fn parse_volume_mapping(value: &str) -> Result<VolumeMapping> {
+    let (value, read_only) = if let Some(value) = value.strip_suffix(":ro") {
+        (value, true)
+    } else {
+        (value, false)
+    };
+    let (host, container) = value
+        .rsplit_once(':')
+        .with_context(|| format!("invalid volume mapping {value}; expected HOST:CONTAINER[:ro]"))?;
+    if host.is_empty() || container.is_empty() || !std::path::Path::new(host).is_absolute() {
+        bail!("volume host must be an absolute path: {value}");
+    }
+    if !container.starts_with('/') {
+        bail!("volume container path must be absolute: {value}");
+    }
+    let container = if container == "/" {
+        "/"
+    } else {
+        container.trim_end_matches('/')
+    };
+    Ok(VolumeMapping {
+        host: host.to_owned(),
+        container: container.to_owned(),
+        read_only,
+    })
+}
+
 fn split_tag(reference: &str) -> (&str, &str) {
     if let Some((repo, tag)) = reference.rsplit_once(':') {
         if !tag.contains('/') {
@@ -685,4 +832,31 @@ fn format_bytes(bytes: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_volume_mapping;
+
+    #[test]
+    fn parses_windows_volume_path() {
+        let value = parse_volume_mapping(r"C:\gitsss-data:/data").unwrap();
+        assert_eq!(value.host, r"C:\gitsss-data");
+        assert_eq!(value.container, "/data");
+        assert!(!value.read_only);
+    }
+
+    #[test]
+    fn parses_read_only_volume() {
+        let value = parse_volume_mapping(r"C:\gitsss-config:/etc/gitsss:ro").unwrap();
+        assert_eq!(value.host, r"C:\gitsss-config");
+        assert_eq!(value.container, "/etc/gitsss");
+        assert!(value.read_only);
+    }
+
+    #[test]
+    fn preserves_root_volume_target() {
+        let value = parse_volume_mapping(r"C:\gitsss-data:/").unwrap();
+        assert_eq!(value.container, "/");
+    }
 }

@@ -94,9 +94,10 @@ impl<'a> Runtime<'a> {
         {
             let status = Command::new("wsl.exe").arg("--status").output();
             let distros = Command::new("wsl.exe").args(["--list", "--quiet"]).output();
+            let status_text = status.as_ref().map(wsl_status_text).unwrap_or_default();
             let available = status
                 .as_ref()
-                .map(|value| value.status.success())
+                .map(|value| wsl_status_is_ready(value.status.success(), &status_text))
                 .unwrap_or(false);
             let distro_text = distros
                 .as_ref()
@@ -108,7 +109,7 @@ impl<'a> Runtime<'a> {
                 "available": available,
                 "managed_distro": "vbox-runtime",
                 "distros": distro_text.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>(),
-                "status": status.map(|value| decode_wsl_output(&value.stdout)).unwrap_or_default(),
+                "status": status_text,
             });
         }
         #[cfg(not(windows))]
@@ -354,9 +355,6 @@ impl<'a> Runtime<'a> {
         let wsl_ip = wsl_ip(&wsl_distro()?)?;
         let mut pids = Vec::new();
         for mapping in &self.record.ports {
-            if mapping.host == mapping.container {
-                continue;
-            }
             #[cfg(windows)]
             let connect = format!("{wsl_ip}:{}", mapping.container);
             #[cfg(not(windows))]
@@ -386,6 +384,240 @@ impl<'a> Runtime<'a> {
         }
         Ok(pids)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn build_runtime_distro() -> Result<String> {
+    wsl_distro()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn build_runtime_distro() -> Result<String> {
+    bail!("Dockerfile builds currently require the native Linux runtime or WSL2")
+}
+
+#[cfg(windows)]
+pub(crate) fn build_host_path(path: &Path) -> Result<String> {
+    let distro = wsl_distro()?;
+    windows_to_wsl_path(path, &wsl_mount_root(&distro)?)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn build_host_path(path: &Path) -> Result<String> {
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+pub(crate) fn build_prepare_image_rootfs(
+    distro: &str,
+    image: &ImageRecord,
+    destination: &str,
+) -> Result<()> {
+    let mount_root = wsl_mount_root(distro)?;
+    let mut script = String::from("set -eu\n");
+    script.push_str(&format!(
+        "root={}\nrm -rf -- \"$root\"\nmkdir -p \"$root\"\n",
+        sh_quote(destination)
+    ));
+    script.push_str("process_whiteouts() {\n");
+    script.push_str("  layer=$1; root=$2\n");
+    script.push_str("  find \"$layer\" -type f -name '.wh..wh..opq' -exec sh -c 'for marker do dir=\\${marker%/*}; find \"$dir\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} \\; ; rm -f -- \"$marker\"; done' sh {} \\;\n");
+    script.push_str("  find \"$layer\" -type f -name '.wh.*' ! -name '.wh..wh..opq' -exec sh -c 'root=$1; layer=$2; shift 2; for marker do dir=\\${marker%/*}; base=\\${marker##*/}; name=\\${base#.wh.}; rel=\\${dir#\"$layer\"}; rel=\\${rel#/}; target=\"$root\"; [ -n \"$rel\" ] && target=\"$target/$rel\"; rm -rf -- \"$target/$name\"; rm -f -- \"$marker\"; done' sh \"$root\" \"$layer\" {} \\;\n");
+    script.push_str("}\n");
+    for layer in &image.layers {
+        let blob = windows_to_wsl_path(&layer.blob, &mount_root)?;
+        script.push_str("layer=$(mktemp -d /tmp/vbox-build-layer.XXXXXX)\n");
+        script.push_str(&format!("blob={}\n", sh_quote(&blob)));
+        script.push_str(&format!(
+            "case {} in *gzip*) gzip -dc \"$blob\" | tar -xpf - -C \"$layer\" ;; *zstd*) zstd -dc \"$blob\" | tar -xpf - -C \"$layer\" ;; *) tar -xpf \"$blob\" -C \"$layer\" ;; esac\n",
+            sh_quote(&layer.media_type)
+        ));
+        script.push_str("process_whiteouts \"$layer\" \"$root\"\ncp -a \"$layer/.\" \"$root/\"\nrm -rf -- \"$layer\"\n");
+    }
+    run_wsl_script(distro, &script)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn build_prepare_image_rootfs(
+    _distro: &str,
+    _image: &ImageRecord,
+    _destination: &str,
+) -> Result<()> {
+    bail!("Dockerfile builds currently require WSL2 on this platform")
+}
+
+#[cfg(windows)]
+pub(crate) fn build_copy(
+    distro: &str,
+    source: &str,
+    rootfs: &str,
+    destination: &str,
+    excludes: &[String],
+) -> Result<()> {
+    let target = format!("{}{}", rootfs.trim_end_matches('/'), destination);
+    let mut script = format!(
+        "set -eu\nsrc={}\ntarget={}\n",
+        sh_quote(source),
+        sh_quote(&target)
+    );
+    if excludes.is_empty() {
+        script.push_str(
+            "if [ -d \"$src\" ]; then mkdir -p \"$target\"; cp -a \"$src/.\" \"$target/\"; \
+             elif [ -d \"$target\" ]; then cp -a \"$src\" \"$target/\"; \
+             else case \"$target\" in */|*/.) mkdir -p \"$target\"; cp -a \"$src\" \"$target/\" ;; \
+             *) mkdir -p \"$(dirname \"$target\")\"; cp -a \"$src\" \"$target\" ;; esac; fi\n",
+        );
+    } else {
+        script.push_str("mkdir -p \"$target\"\n");
+        script.push_str("tar -C \"$src\"");
+        for exclude in excludes {
+            script.push_str(&format!(" --exclude={}", sh_quote(exclude)));
+        }
+        script.push_str(" -cf - . | tar -C \"$target\" -xpf -\n");
+    }
+    run_wsl_script(distro, &script)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn build_copy(
+    _distro: &str,
+    _source: &str,
+    _rootfs: &str,
+    _destination: &str,
+    _excludes: &[String],
+) -> Result<()> {
+    bail!("Dockerfile builds currently require WSL2 on this platform")
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BuildMount {
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+    pub create_source: bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn build_run(
+    distro: &str,
+    rootfs: &str,
+    command: &str,
+    workdir: &str,
+    env: &[String],
+    bind_mounts: &[BuildMount],
+) -> Result<()> {
+    let mut script = String::from("set -eu\n");
+    script.push_str(&format!("root={}\n", sh_quote(rootfs)));
+    let network_target = format!("{rootfs}/etc/resolv.conf");
+    let network_backup = format!("{rootfs}/etc/.vbox-resolv-backup");
+    let network_link = format!("{rootfs}/etc/.vbox-resolv-link");
+    script.push_str("cleanup() {\n");
+    script.push_str(&format!(
+        "  umount -l -- {} 2>/dev/null || true\n  rm -f -- {}\n  if [ -f {} ]; then mv -- {} {}; elif [ -f {} ]; then link=$(cat {}); ln -s \"$link\" {}; fi\n",
+        sh_quote(&network_target),
+        sh_quote(&network_target),
+        sh_quote(&network_backup),
+        sh_quote(&network_backup),
+        sh_quote(&network_target),
+        sh_quote(&network_link),
+        sh_quote(&network_link),
+        sh_quote(&network_target),
+    ));
+    script.push_str(&format!(
+        "  umount -l -- {} 2>/dev/null || true\n",
+        sh_quote(&format!("{rootfs}/proc"))
+    ));
+    for mount in bind_mounts {
+        let target = format!("{}{}", rootfs.trim_end_matches('/'), mount.target);
+        script.push_str(&format!(
+            "  umount -l -- {} 2>/dev/null || true\n",
+            sh_quote(&target)
+        ));
+    }
+    script.push_str("  :\n}\ntrap cleanup EXIT\n");
+    script.push_str(&format!(
+        "mkdir -p {}\nif [ -L {} ]; then readlink {} > {}; elif [ -f {} ]; then cp -a {} {}; fi\nrm -f {}\n: > {}\nmount --bind /etc/resolv.conf {}\n",
+        sh_quote(&format!("{rootfs}/etc")),
+        sh_quote(&network_target),
+        sh_quote(&network_target),
+        sh_quote(&network_link),
+        sh_quote(&network_target),
+        sh_quote(&network_target),
+        sh_quote(&network_backup),
+        sh_quote(&network_target),
+        sh_quote(&network_target),
+        sh_quote(&network_target),
+    ));
+    script.push_str(&format!(
+        "mkdir -p {}\nmount -t proc proc {}\n",
+        sh_quote(&format!("{rootfs}/proc")),
+        sh_quote(&format!("{rootfs}/proc"))
+    ));
+    for mount in bind_mounts {
+        let target = format!("{}{}", rootfs.trim_end_matches('/'), mount.target);
+        if mount.create_source {
+            script.push_str(&format!("mkdir -p {}\n", sh_quote(&mount.source)));
+        }
+        script.push_str(&format!(
+            "mkdir -p {}\nmount --bind {} {}\n",
+            sh_quote(&target),
+            sh_quote(&mount.source),
+            sh_quote(&target)
+        ));
+        if mount.read_only {
+            script.push_str(&format!("mount -o remount,bind,ro {}\n", sh_quote(&target)));
+        }
+    }
+    script.push_str(&format!(
+        "mkdir -p {}\n",
+        sh_quote(&format!("{}{}", rootfs.trim_end_matches('/'), workdir))
+    ));
+    let mut inner = format!("cd {}", sh_quote(workdir));
+    for value in env {
+        let Some((key, value)) = value.split_once('=') else {
+            bail!("invalid build environment variable: {value}");
+        };
+        inner.push_str(&format!(" && export {}={}", key, sh_quote(value)));
+    }
+    inner.push_str(" && ");
+    inner.push_str(command);
+    script.push_str(&format!(
+        "chroot {} /bin/sh -c {}\n",
+        sh_quote(rootfs),
+        sh_quote(&inner)
+    ));
+    run_wsl_script(distro, &script)
+        .with_context(|| format!("executing Dockerfile RUN command: {command}"))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn build_run(
+    _distro: &str,
+    _rootfs: &str,
+    _command: &str,
+    _workdir: &str,
+    _env: &[String],
+    _bind_mounts: &[BuildMount],
+) -> Result<()> {
+    bail!("Dockerfile builds currently require WSL2 on this platform")
+}
+
+#[cfg(windows)]
+pub(crate) fn build_archive(distro: &str, rootfs: &str, archive: &Path) -> Result<()> {
+    let mount_root = wsl_mount_root(distro)?;
+    let archive = windows_to_wsl_path(archive, &mount_root)?;
+    let script = format!(
+        "set -eu\nmkdir -p $(dirname {})\ntar --numeric-owner -C {} -cf {} .\n",
+        sh_quote(&archive),
+        sh_quote(rootfs),
+        sh_quote(&archive)
+    );
+    run_wsl_script(distro, &script)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn build_archive(_distro: &str, _rootfs: &str, _archive: &Path) -> Result<()> {
+    bail!("Dockerfile builds currently require WSL2 on this platform")
 }
 
 pub fn run_proxy(listen: &str, connect: &str) -> Result<()> {
@@ -448,19 +680,80 @@ impl<'a> Runtime<'a> {
         }
         let container_dir = format!("/var/lib/vbox/containers/{}", self.record.id);
         let pid_file = format!("{container_dir}/pid");
+        let mut volume_setup = String::new();
+        let mut volume_cleanup = String::new();
+        if !self.record.volumes.is_empty() {
+            let mount_root = wsl_mount_root(&distro)?;
+            for volume in &self.record.volumes {
+                let host = windows_to_wsl_path(Path::new(&volume.host), &mount_root)?;
+                let target = format!("{}{container}", rootfs, container = volume.container);
+                volume_setup.push_str(&format!(
+                    "mkdir -p {target}\nmount --bind {host} {target}\n",
+                    host = sh_quote(&host),
+                    target = sh_quote(&target),
+                ));
+                if volume.read_only {
+                    volume_setup.push_str(&format!(
+                        "mount -o remount,bind,ro {target}\n",
+                        target = sh_quote(&target),
+                    ));
+                }
+                volume_cleanup.push_str(&format!(
+                    "  umount -l -- {target} 2>/dev/null || true\n",
+                    target = sh_quote(&target),
+                ));
+            }
+        }
+        let proc_target = format!("{rootfs}/proc");
+        let runtime_setup = format!(
+            "mkdir -p {proc}\nmount -t proc proc {proc}\n",
+            proc = sh_quote(&proc_target)
+        );
+        let runtime_cleanup = format!(
+            "cleanup() {{\n  umount -l -- {proc} 2>/dev/null || true\n{volume_cleanup}}}\ntrap cleanup EXIT\n",
+            proc = sh_quote(&proc_target),
+            volume_cleanup = volume_cleanup
+        );
+        let command_prefix = if self.record.volumes.is_empty() || !self.is_exec {
+            "exec"
+        } else {
+            ""
+        };
+        let invocation = invocation.replacen("exec", command_prefix, 1);
+        let user_setup = if let Some(user) = &self.record.user {
+            format!(
+                "requested_user={}\nrun_user=${{requested_user%%:*}}\n",
+                sh_quote(user)
+            )
+        } else {
+            "requested_user=\nrun_user=\n".into()
+        };
+        let run_container = format!(
+            "run_container() {{ if [ -n \"$run_user\" ]; then chroot {} /bin/su -mp -s /bin/sh -c \"$1\" \"$run_user\"; else chroot {} /bin/sh -c \"$1\"; fi; }}\n",
+            sh_quote(&rootfs),
+            sh_quote(&rootfs)
+        );
         let script = if self.is_exec {
             format!(
-                "exec chroot {root} /bin/sh -c {inner}\n",
-                root = sh_quote(&rootfs),
+                "set -eu\n{runtime_setup}{runtime_cleanup}{volume_setup}{user_setup}{run_container}run_container {inner}\n",
                 inner = sh_quote(&invocation),
+                volume_setup = volume_setup,
+                runtime_setup = runtime_setup,
+                runtime_cleanup = runtime_cleanup,
+                user_setup = user_setup,
+                run_container = run_container,
             )
         } else {
             format!(
-                "set -eu\nmkdir -p {dir}\nrm -f {pid}\n(chroot {root} /bin/sh -c {inner}) &\npid=$!\nprintf '%s\\n' \"$pid\" > {pid}\nwait \"$pid\"\n",
+                "set -eu\n{runtime_setup}{runtime_cleanup}{volume_setup}{user_setup}{run_container}mkdir -p {dir}\nrm -f {pid}\n(run_container {inner}) &\npid=$!\nprintf '%s\\n' \"$pid\" > {pid}\nwait \"$pid\"\n",
                 dir = sh_quote(&container_dir),
                 pid = sh_quote(&pid_file),
-                root = sh_quote(&rootfs),
                 inner = sh_quote(&invocation),
+                volume_setup = volume_setup,
+                runtime_setup = runtime_setup,
+                runtime_cleanup = runtime_cleanup,
+                user_setup = user_setup,
+                run_container = run_container,
             )
         };
         command.args(["sh", "-s"]).stdin(Stdio::piped());
@@ -534,12 +827,25 @@ fn wsl_distro() -> Result<String> {
             return Ok(value);
         }
     }
+    let status = Command::new("wsl.exe")
+        .arg("--status")
+        .output()
+        .context("checking WSL2 status")?;
+    let status_text = wsl_status_text(&status);
+    if !wsl_status_is_ready(status.status.success(), &status_text) {
+        bail!(
+            "WSL2 is not ready; reboot Windows after enabling WSL2/VirtualMachinePlatform or use Windows-native images. Status: {}",
+            status_text.trim()
+        );
+    }
     let output = Command::new("wsl.exe")
         .args(["--list", "--quiet"])
         .output()
         .context("checking WSL2 distributions")?;
     if !output.status.success() {
-        bail!("WSL2 unavailable; install/enable WSL2 or use Windows-native images");
+        bail!(
+            "WSL2 distributions are unavailable; install/enable WSL2 or use Windows-native images"
+        );
     }
     let distros = decode_wsl_output(&output.stdout);
     if let Some(managed) = distros
@@ -551,6 +857,38 @@ fn wsl_distro() -> Result<String> {
     }
     install_managed_wsl_distro()?;
     Ok("vbox-runtime".into())
+}
+
+#[cfg(windows)]
+fn wsl_status_text(output: &Output) -> String {
+    let stdout = decode_wsl_output(&output.stdout);
+    let stderr = decode_wsl_output(&output.stderr);
+    if stderr.trim().is_empty() {
+        stdout
+    } else if stdout.trim().is_empty() {
+        stderr
+    } else {
+        format!("{stdout}\n{stderr}")
+    }
+}
+
+#[cfg(windows)]
+fn wsl_status_is_ready(success: bool, status: &str) -> bool {
+    if !success {
+        return false;
+    }
+    let status = status.to_ascii_lowercase();
+    ![
+        "wsl2 could not start",
+        "wsl2 cannot start",
+        "wsl2 is not running",
+        "virtualization is not enabled",
+        "virtual machine platform",
+        "wsl2 无法启动",
+        "未启用虚拟化",
+    ]
+    .iter()
+    .any(|marker| status.contains(marker))
 }
 
 #[cfg(windows)]
@@ -653,7 +991,7 @@ fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
     let mut child = Command::new("wsl.exe")
         .args(["-d", distro, "--user", "root", "--", "sh", "-s"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting WSL2 script in {distro}"))?;
@@ -665,8 +1003,13 @@ fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
     let output = child.wait_with_output()?;
     if !output.status.success() {
         bail!(
-            "WSL2 rootfs setup failed: {}",
-            decode_wsl_output(&output.stderr).trim()
+            "WSL2 rootfs setup failed: {}{}",
+            decode_wsl_output(&output.stderr).trim(),
+            if output.stdout.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", decode_wsl_output(&output.stdout).trim())
+            }
         );
     }
     Ok(())
@@ -674,7 +1017,11 @@ fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
 
 #[cfg(windows)]
 fn windows_to_wsl_path(path: &Path, mount_root: &str) -> Result<String> {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .to_owned();
     let bytes = raw.as_bytes();
     if bytes.len() < 3 || bytes[1] != b':' {
         bail!("cannot map Windows path into WSL2: {raw}");
@@ -745,6 +1092,7 @@ mod tests {
             cmd: vec!["-c".into(), "echo ok".into()],
             env: vec![],
             workdir: None,
+            user: None,
             layers: vec![],
             size: 0,
             image_dir: PathBuf::from("."),
@@ -755,5 +1103,24 @@ mod tests {
     fn command_keeps_entrypoint_when_command_overridden() {
         let result = ContainerSpec::resolve_command(&image(), None, vec!["echo".into()]).unwrap();
         assert_eq!(result, vec!["/bin/sh", "echo"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reports_wsl_not_ready_when_virtualization_is_pending() {
+        assert!(!super::wsl_status_is_ready(
+            true,
+            "WSL2 cannot start because virtualization is not enabled"
+        ));
+        assert!(!super::wsl_status_is_ready(
+            true,
+            "WSL2 无法启动，因为此计算机上未启用虚拟化"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_ready_wsl_status() {
+        assert!(super::wsl_status_is_ready(true, "Default Version: 2"));
     }
 }

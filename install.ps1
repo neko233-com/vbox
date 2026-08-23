@@ -46,8 +46,22 @@ function Ensure-Wsl2 {
         throw 'wsl.exe is not available. Use Windows Update or enable WSL, then rerun install.ps1.'
     }
 
-    & wsl.exe --status 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    $status = Get-WslStatus
+    $statusText = $status.Text
+    $statusReady = $status.ExitCode -eq 0
+    foreach ($marker in @(
+            'WSL2 could not start',
+            'WSL2 cannot start',
+            'virtualization is not enabled',
+            'WSL2 无法启动',
+            '未启用虚拟化'
+        )) {
+        if ($statusText -match [regex]::Escape($marker)) {
+            $statusReady = $false
+            break
+        }
+    }
+    if ($statusReady) {
         return
     }
 
@@ -58,6 +72,35 @@ function Ensure-Wsl2 {
     }
     Write-Host 'WSL2 feature installation completed. Windows may require a reboot; reboot, then rerun install.ps1.'
     exit 0
+}
+
+function Get-WslStatus {
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = 'wsl.exe'
+    $startInfo.Arguments = '--status'
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.Encoding]::Unicode
+    $startInfo.StandardErrorEncoding = [Text.Encoding]::Unicode
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        [void]$process.Start()
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        $text = if ([string]::IsNullOrWhiteSpace($stderr)) {
+            $stdout
+        } elseif ([string]::IsNullOrWhiteSpace($stdout)) {
+            $stderr
+        } else {
+            "$stdout`n$stderr"
+        }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Text = $text }
+    } finally {
+        $process.Dispose()
+    }
 }
 
 Ensure-Wsl2
