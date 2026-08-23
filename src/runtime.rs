@@ -17,9 +17,15 @@ impl ContainerSpec {
         entrypoint: Option<String>,
         command: Vec<String>,
     ) -> Result<Vec<String>> {
-        let entrypoint = entrypoint
-            .map(|value| vec![value])
-            .unwrap_or_else(|| image.entrypoint.clone());
+        Self::resolve_command_parts(image, entrypoint.map(|value| vec![value]), command)
+    }
+
+    pub fn resolve_command_parts(
+        image: &ImageRecord,
+        entrypoint: Option<Vec<String>>,
+        command: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let entrypoint = entrypoint.unwrap_or_else(|| image.entrypoint.clone());
         let command = if command.is_empty() {
             image.cmd.clone()
         } else {
@@ -262,6 +268,28 @@ impl<'a> Runtime<'a> {
                 );
             }
         }
+    }
+
+    pub fn remove_named_volume(name: &str) -> Result<()> {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|value| value.is_ascii_alphanumeric() || value == '-' || value == '_')
+        {
+            bail!("invalid vbox named volume: {name}");
+        }
+        #[cfg(windows)]
+        {
+            let distro = wsl_distro()?;
+            let path = format!("/var/lib/vbox/volumes/{name}");
+            wsl_output(
+                &distro,
+                &["sh", "-c", &format!("rm -rf -- {}", sh_quote(&path))],
+            )?;
+        }
+        #[cfg(not(windows))]
+        let _ = name;
+        Ok(())
     }
 
     pub fn stop_pids(pids: &[u32]) {
@@ -685,10 +713,32 @@ impl<'a> Runtime<'a> {
         if !self.record.volumes.is_empty() {
             let mount_root = wsl_mount_root(&distro)?;
             for volume in &self.record.volumes {
-                let host = windows_to_wsl_path(Path::new(&volume.host), &mount_root)?;
+                let (host, host_setup) =
+                    if let Some(name) = volume.host.strip_prefix("vbox-volume://") {
+                        if name.is_empty()
+                            || !name.chars().all(|value| {
+                                value.is_ascii_alphanumeric() || value == '-' || value == '_'
+                            })
+                        {
+                            bail!("invalid vbox named volume: {}", volume.host);
+                        }
+                        (
+                            format!("/var/lib/vbox/volumes/{name}"),
+                            format!(
+                                "mkdir -p {}\n",
+                                sh_quote(&format!("/var/lib/vbox/volumes/{name}"))
+                            ),
+                        )
+                    } else {
+                        (
+                            windows_to_wsl_path(Path::new(&volume.host), &mount_root)?,
+                            String::new(),
+                        )
+                    };
                 let target = format!("{}{container}", rootfs, container = volume.container);
                 volume_setup.push_str(&format!(
-                    "mkdir -p {target}\nmount --bind {host} {target}\n",
+                    "{host_setup}if [ -d {host} ]; then mkdir -p {target}; else mkdir -p $(dirname {target}); touch {target}; fi\nmount --bind {host} {target}\n",
+                    host_setup = host_setup,
                     host = sh_quote(&host),
                     target = sh_quote(&target),
                 ));
@@ -705,13 +755,16 @@ impl<'a> Runtime<'a> {
             }
         }
         let proc_target = format!("{rootfs}/proc");
+        let dev_target = format!("{rootfs}/dev");
         let runtime_setup = format!(
-            "mkdir -p {proc}\nmount -t proc proc {proc}\n",
-            proc = sh_quote(&proc_target)
+            "mkdir -p {proc} {dev}/pts {dev}/shm\nmount -t proc proc {proc}\nfor device in null zero random urandom tty; do rm -rf {dev}/$device; touch {dev}/$device; mount --bind /dev/$device {dev}/$device; done\nrm -rf {dev}/pts; mkdir -p {dev}/pts; mount --bind /dev/pts {dev}/pts\nrm -rf {dev}/shm; mkdir -p {dev}/shm; mount -t tmpfs tmpfs {dev}/shm\nrm -rf {dev}/ptmx; ln -s pts/ptmx {dev}/ptmx\n",
+            proc = sh_quote(&proc_target),
+            dev = sh_quote(&dev_target),
         );
         let runtime_cleanup = format!(
-            "cleanup() {{\n  umount -l -- {proc} 2>/dev/null || true\n{volume_cleanup}}}\ntrap cleanup EXIT\n",
+            "cleanup() {{\n  umount -l -- {dev}/shm 2>/dev/null || true\n  umount -l -- {dev}/pts 2>/dev/null || true\n  for device in null zero random urandom tty; do umount -l -- {dev}/$device 2>/dev/null || true; done\n  umount -l -- {proc} 2>/dev/null || true\n{volume_cleanup}}}\ntrap cleanup EXIT\n",
             proc = sh_quote(&proc_target),
+            dev = sh_quote(&dev_target),
             volume_cleanup = volume_cleanup
         );
         let command_prefix = if self.record.volumes.is_empty() || !self.is_exec {

@@ -1,4 +1,5 @@
 mod builder;
+mod compose;
 mod control;
 mod dockerfile;
 mod registry;
@@ -9,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use registry::{ImageReference, RegistryClient};
 use runtime::{ContainerSpec, Runtime};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::PathBuf;
@@ -29,6 +31,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Print Docker-compatible client version information.
+    Version,
     /// Print client and storage information.
     Info,
     /// Print an agent-friendly diagnostic report.
@@ -127,6 +131,20 @@ enum Command {
         #[arg(short, long)]
         force: bool,
     },
+    /// Manage a Compose project without Docker.
+    Compose {
+        /// Compose file path.
+        #[arg(short = 'f', long = "file", default_value = "compose.yaml")]
+        file: PathBuf,
+        /// Project name used for generated container names.
+        #[arg(short = 'p', long = "project-name")]
+        project_name: Option<String>,
+        /// Compose action, such as up, down, ps, logs, or build.
+        action: String,
+        /// Action options and service names.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Internal TCP port proxy used by the Windows WSL2 backend.
     #[command(name = "__proxy", hide = true)]
     Proxy {
@@ -138,39 +156,41 @@ enum Command {
 }
 
 #[derive(Args, Debug, Clone)]
-struct ContainerArgs {
+pub(crate) struct ContainerArgs {
     /// Run in background.
     #[arg(short = 'd', long)]
-    detach: bool,
+    pub(crate) detach: bool,
     /// Remove the container after it exits.
     #[arg(long = "rm")]
-    auto_remove: bool,
+    pub(crate) auto_remove: bool,
     /// Assign a name.
     #[arg(long)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     /// Set environment variable (KEY=VALUE).
     #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
-    env: Vec<String>,
+    pub(crate) env: Vec<String>,
     /// Set the working directory inside the container.
     #[arg(short = 'w', long = "workdir")]
-    workdir: Option<String>,
+    pub(crate) workdir: Option<String>,
     /// Publish host port to container port (HOST:CONTAINER).
     #[arg(short = 'p', long = "publish", value_name = "HOST:CONTAINER")]
-    publish: Vec<String>,
+    pub(crate) publish: Vec<String>,
     /// Bind a host directory into the container (HOST:CONTAINER[:ro]).
     #[arg(short = 'v', long = "volume", value_name = "HOST:CONTAINER[:ro]")]
-    volume: Vec<String>,
+    pub(crate) volume: Vec<String>,
     /// Override image entrypoint.
     #[arg(long)]
-    entrypoint: Option<String>,
+    pub(crate) entrypoint: Option<String>,
+    #[arg(skip)]
+    pub(crate) entrypoint_args: Option<Vec<String>>,
     /// Set the user used to run the container (USER, UID, or UID:GID).
     #[arg(short = 'u', long = "user")]
-    user: Option<String>,
+    pub(crate) user: Option<String>,
     /// Image reference, e.g. alpine:latest.
-    image: String,
+    pub(crate) image: String,
     /// Command and arguments after image.
     #[arg(required = false, trailing_var_arg = true)]
-    command: Vec<String>,
+    pub(crate) command: Vec<String>,
 }
 
 fn main() {
@@ -222,6 +242,11 @@ fn run() -> Result<()> {
     let store = Store::open()?;
 
     match cli.command {
+        Command::Version => {
+            println!("Client: vbox {}", env!("CARGO_PKG_VERSION"));
+            println!("Server: vbox {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Command::Info => info(&store),
         Command::Doctor { json } => doctor(&store, json),
         Command::Serve {
@@ -290,6 +315,12 @@ fn run() -> Result<()> {
         Command::Exec { name, command } => exec_container(&store, &name, command),
         Command::Logs { name } => logs(&store, &name),
         Command::Rm { name, force } => remove_container(&store, &name, force),
+        Command::Compose {
+            file,
+            project_name,
+            action,
+            args,
+        } => compose_project(&store, &file, project_name.as_deref(), &action, &args),
         Command::Proxy { listen, connect } => runtime::run_proxy(&listen, &connect),
     }
 }
@@ -539,7 +570,11 @@ fn remove_image(store: &Store, image: &str) -> Result<()> {
     Ok(())
 }
 
-fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<ContainerRecord> {
+pub(crate) fn create_container(
+    store: &Store,
+    args: ContainerArgs,
+    start: bool,
+) -> Result<ContainerRecord> {
     let image = ensure_image(store, &args.image)?;
     let name = args
         .name
@@ -548,7 +583,10 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
         bail!("container name already exists: {name}");
     }
 
-    let command = ContainerSpec::resolve_command(&image, args.entrypoint, args.command)?;
+    let entrypoint = args
+        .entrypoint_args
+        .or_else(|| args.entrypoint.map(|value| vec![value]));
+    let command = ContainerSpec::resolve_command_parts(&image, entrypoint, args.command)?;
     let rootfs = if cfg!(windows) && image.os == "linux" {
         image.image_dir.join("rootfs")
     } else {
@@ -594,7 +632,7 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
     }
 }
 
-fn start_container(store: &Store, name: &str) -> Result<()> {
+pub(crate) fn start_container(store: &Store, name: &str) -> Result<()> {
     let record = store
         .find_container(name)?
         .with_context(|| format!("container not found: {name}"))?;
@@ -658,7 +696,7 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
     }
 }
 
-fn list_containers(store: &Store, all: bool) -> Result<()> {
+pub(crate) fn list_containers(store: &Store, all: bool) -> Result<()> {
     println!("CONTAINER ID\tNAME\tIMAGE\tSTATUS\tCOMMAND");
     for mut record in store.list_containers()? {
         if record.status == "running"
@@ -716,7 +754,7 @@ fn exec_container(store: &Store, name: &str, command: Vec<String>) -> Result<()>
     Ok(())
 }
 
-fn stop_container(store: &Store, name: &str) -> Result<()> {
+pub(crate) fn stop_container(store: &Store, name: &str) -> Result<()> {
     let mut record = store
         .find_container(name)?
         .with_context(|| format!("container not found: {name}"))?;
@@ -729,7 +767,7 @@ fn stop_container(store: &Store, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn logs(store: &Store, name: &str) -> Result<()> {
+pub(crate) fn logs(store: &Store, name: &str) -> Result<()> {
     let record = store
         .find_container(name)?
         .with_context(|| format!("container not found: {name}"))?;
@@ -739,7 +777,7 @@ fn logs(store: &Store, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_container(store: &Store, name: &str, force: bool) -> Result<()> {
+pub(crate) fn remove_container(store: &Store, name: &str, force: bool) -> Result<()> {
     let record = store
         .find_container(name)?
         .with_context(|| format!("container not found: {name}"))?;
@@ -782,7 +820,7 @@ fn load_image(store: &Store, archive: &PathBuf, tag: Option<&str>) -> Result<()>
     Ok(())
 }
 
-fn build_image(
+pub(crate) fn build_image(
     store: &Store,
     context: &PathBuf,
     dockerfile: &PathBuf,
@@ -800,6 +838,340 @@ fn build_image(
     Ok(())
 }
 
+fn compose_project(
+    store: &Store,
+    file: &PathBuf,
+    project_name: Option<&str>,
+    action: &str,
+    args: &[String],
+) -> Result<()> {
+    let project = compose::load(file, project_name)?;
+    match action.to_ascii_lowercase().as_str() {
+        "config" => {
+            print!("{}", fs::read_to_string(file)?);
+            Ok(())
+        }
+        "version" => {
+            println!("Docker Compose compatibility: vbox {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "build" => compose_build(store, &project, args),
+        "pull" => compose_pull(store, &project, args),
+        "up" => compose_up(store, &project, args),
+        "down" => compose_down(store, &project, args),
+        "ps" => list_containers(store, true),
+        "logs" => compose_logs(store, &project, args),
+        "start" => compose_action(store, &project, args, start_container),
+        "stop" => compose_action(store, &project, args, stop_container),
+        "restart" => {
+            compose_action(store, &project, args, stop_container)?;
+            compose_action(store, &project, args, start_container)
+        }
+        other => bail!(
+            "unsupported Compose action `{other}`; supported actions: build, config, down, logs, pull, ps, restart, start, stop, up"
+        ),
+    }
+}
+
+fn compose_build(store: &Store, project: &compose::ComposeProject, args: &[String]) -> Result<()> {
+    let selected = compose_selected_services(project, args);
+    for name in selected {
+        let service = &project.services[&name];
+        let Some(build) = &service.build else {
+            continue;
+        };
+        let image = service
+            .image
+            .clone()
+            .unwrap_or_else(|| format!("{}-{}:latest", project.name, name));
+        build_image(
+            store,
+            &build.context,
+            &build.dockerfile,
+            &image,
+            &build.args,
+        )?;
+    }
+    Ok(())
+}
+
+fn compose_pull(store: &Store, project: &compose::ComposeProject, args: &[String]) -> Result<()> {
+    let selected = compose_selected_services(project, args);
+    for name in selected {
+        if let Some(image) = &project.services[&name].image {
+            pull(store, image)?;
+        }
+    }
+    Ok(())
+}
+
+fn compose_up(store: &Store, project: &compose::ComposeProject, args: &[String]) -> Result<()> {
+    let force_recreate = compose_flag(args, &["--force-recreate"]);
+    let build = compose_flag(args, &["--build"]);
+    let order = compose_start_order(project, &compose_selected_services(project, args))?;
+    for name in order {
+        let service = &project.services[&name];
+        let container_name = compose_container_name(project, &name, service);
+        if let Some(existing) = store.find_container(&container_name)? {
+            if force_recreate {
+                remove_container(store, &container_name, true)?;
+            } else if existing.status == "running" {
+                println!("{container_name} is already running");
+                continue;
+            } else {
+                start_container(store, &container_name)?;
+                continue;
+            }
+        }
+        let image = compose_image(store, project, &name, service, build)?;
+        let volumes = compose_volume_args(store, project, service)?;
+        let entrypoint_args = service.entrypoint.clone();
+        let entrypoint = entrypoint_args
+            .as_ref()
+            .and_then(|values| values.first().cloned());
+        let record = create_container(
+            store,
+            ContainerArgs {
+                detach: true,
+                auto_remove: false,
+                name: Some(container_name.clone()),
+                env: service.environment.clone(),
+                workdir: service.workdir.clone(),
+                publish: service
+                    .ports
+                    .iter()
+                    .map(|value| normalize_compose_port(value))
+                    .collect(),
+                volume: volumes,
+                entrypoint,
+                entrypoint_args,
+                user: service.user.clone(),
+                image,
+                command: service.command.clone(),
+            },
+            true,
+        )?;
+        println!("{name}: {}", record.id);
+    }
+    if !compose_flag(args, &["-d", "--detach"]) {
+        eprintln!(
+            "vbox: Compose up runs services detached; use `vbox compose logs` to follow output"
+        );
+    }
+    Ok(())
+}
+
+fn compose_down(store: &Store, project: &compose::ComposeProject, args: &[String]) -> Result<()> {
+    for name in project.services.keys() {
+        let service = &project.services[name];
+        let container_name = compose_container_name(project, name, service);
+        if store.find_container(&container_name)?.is_some() {
+            remove_container(store, &container_name, true)?;
+        }
+    }
+    if compose_flag(args, &["-v", "--volumes"]) {
+        for actual in project.volumes.values() {
+            runtime::Runtime::remove_named_volume(&sanitize_compose_name(actual))?;
+        }
+    }
+    Ok(())
+}
+
+fn compose_logs(store: &Store, project: &compose::ComposeProject, args: &[String]) -> Result<()> {
+    let selected = compose_selected_services(project, args);
+    for name in selected {
+        let container_name = compose_container_name(project, &name, &project.services[&name]);
+        if store.find_container(&container_name)?.is_some() {
+            logs(store, &container_name)?;
+        }
+    }
+    Ok(())
+}
+
+fn compose_action(
+    store: &Store,
+    project: &compose::ComposeProject,
+    args: &[String],
+    action: fn(&Store, &str) -> Result<()>,
+) -> Result<()> {
+    for name in compose_selected_services(project, args) {
+        let container_name = compose_container_name(project, &name, &project.services[&name]);
+        if store.find_container(&container_name)?.is_some() {
+            action(store, &container_name)?;
+        }
+    }
+    Ok(())
+}
+
+fn compose_image(
+    store: &Store,
+    project: &compose::ComposeProject,
+    name: &str,
+    service: &compose::ComposeService,
+    build: bool,
+) -> Result<String> {
+    let image = service
+        .image
+        .clone()
+        .unwrap_or_else(|| format!("{}-{}:latest", project.name, name));
+    let exists = ImageReference::parse(&image)
+        .ok()
+        .and_then(|reference| store.find_image(&reference.display).ok().flatten())
+        .is_some();
+    if let Some(build_spec) = &service.build {
+        if build || !exists {
+            build_image(
+                store,
+                &build_spec.context,
+                &build_spec.dockerfile,
+                &image,
+                &build_spec.args,
+            )?;
+        }
+    }
+    Ok(image)
+}
+
+fn compose_volume_args(
+    _store: &Store,
+    project: &compose::ComposeProject,
+    service: &compose::ComposeService,
+) -> Result<Vec<String>> {
+    let mut result = Vec::new();
+    for volume in &service.volumes {
+        let host = if volume.named {
+            let actual = project
+                .volumes
+                .get(&volume.source)
+                .unwrap_or(&volume.source);
+            PathBuf::from(format!("vbox-volume://{}", sanitize_compose_name(actual)))
+        } else {
+            let source = PathBuf::from(&volume.source);
+            let source = if source.is_absolute() {
+                source
+            } else {
+                project.directory.join(source)
+            };
+            let source = if cfg!(windows) && volume.source.starts_with('/') {
+                _store
+                    .root()
+                    .join("compose-host")
+                    .join(volume.source.trim_start_matches('/').replace('/', "_"))
+            } else {
+                source
+            };
+            if volume.source.ends_with(".sock") {
+                if let Some(parent) = source.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !source.exists() {
+                    fs::File::create(&source)?;
+                }
+            } else {
+                fs::create_dir_all(&source)?;
+            }
+            source
+        };
+        result.push(format!(
+            "{}:{}{}",
+            host.display(),
+            volume.target,
+            if volume.read_only { ":ro" } else { "" }
+        ));
+    }
+    Ok(result)
+}
+
+fn normalize_compose_port(value: &str) -> String {
+    let parts: Vec<&str> = value.split(':').collect();
+    match parts.as_slice() {
+        [container] => format!("{container}:{container}"),
+        [host, container] => format!("{host}:{container}"),
+        _ => format!("{}:{}", parts[parts.len() - 2], parts[parts.len() - 1]),
+    }
+}
+
+fn compose_selected_services(project: &compose::ComposeProject, args: &[String]) -> Vec<String> {
+    let selected = args
+        .iter()
+        .filter(|value| !value.starts_with('-') && !value.contains('='))
+        .filter(|value| project.services.contains_key(*value))
+        .cloned()
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        project.services.keys().cloned().collect()
+    } else {
+        selected
+    }
+}
+
+fn compose_start_order(
+    project: &compose::ComposeProject,
+    selected: &[String],
+) -> Result<Vec<String>> {
+    fn visit(
+        project: &compose::ComposeProject,
+        name: &str,
+        visiting: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) -> Result<()> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name.to_owned()) {
+            bail!("Compose depends_on cycle includes {name}");
+        }
+        let service = project
+            .services
+            .get(name)
+            .with_context(|| format!("Compose service not found: {name}"))?;
+        for dependency in &service.depends_on {
+            visit(project, dependency, visiting, visited, order)?;
+        }
+        visiting.remove(name);
+        visited.insert(name.to_owned());
+        order.push(name.to_owned());
+        Ok(())
+    }
+
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::new();
+    for name in selected {
+        visit(project, name, &mut visiting, &mut visited, &mut order)?;
+    }
+    Ok(order)
+}
+
+fn compose_container_name(
+    project: &compose::ComposeProject,
+    service_name: &str,
+    service: &compose::ComposeService,
+) -> String {
+    service
+        .container_name
+        .clone()
+        .unwrap_or_else(|| format!("{}-{}-1", project.name, service_name))
+}
+
+fn compose_flag(args: &[String], names: &[&str]) -> bool {
+    args.iter().any(|value| names.contains(&value.as_str()))
+}
+
+fn sanitize_compose_name(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+}
+
 fn parse_volume_mapping(value: &str) -> Result<VolumeMapping> {
     let (value, read_only) = if let Some(value) = value.strip_suffix(":ro") {
         (value, true)
@@ -809,7 +1181,10 @@ fn parse_volume_mapping(value: &str) -> Result<VolumeMapping> {
     let (host, container) = value
         .rsplit_once(':')
         .with_context(|| format!("invalid volume mapping {value}; expected HOST:CONTAINER[:ro]"))?;
-    if host.is_empty() || container.is_empty() || !std::path::Path::new(host).is_absolute() {
+    if host.is_empty()
+        || container.is_empty()
+        || (!std::path::Path::new(host).is_absolute() && !host.starts_with("vbox-volume://"))
+    {
         bail!("volume host must be an absolute path: {value}");
     }
     if !container.starts_with('/') {
@@ -857,7 +1232,7 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_volume_mapping;
+    use super::{normalize_compose_port, parse_volume_mapping};
 
     #[test]
     fn parses_windows_volume_path() {
@@ -879,5 +1254,19 @@ mod tests {
     fn preserves_root_volume_target() {
         let value = parse_volume_mapping(r"C:\gitsss-data:/").unwrap();
         assert_eq!(value.container, "/");
+    }
+
+    #[test]
+    fn parses_vbox_named_volume_mapping() {
+        let value = parse_volume_mapping("vbox-volume://gitsss-data:/data").unwrap();
+        assert_eq!(value.host, "vbox-volume://gitsss-data");
+        assert_eq!(value.container, "/data");
+    }
+
+    #[test]
+    fn normalizes_compose_port_bindings() {
+        assert_eq!(normalize_compose_port("127.0.0.1:8080:80"), "8080:80");
+        assert_eq!(normalize_compose_port("8080:80"), "8080:80");
+        assert_eq!(normalize_compose_port("80"), "80:80");
     }
 }
