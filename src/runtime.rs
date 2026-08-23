@@ -813,11 +813,16 @@ fn stop_wsl_process(record: &ContainerRecord) {
     let pid_file = format!("/var/lib/vbox/containers/{}/pid", record.id);
     let legacy_pid_file = format!("/var/lib/vbox/containers/{}/rootfs/run/vbox.pid", record.id);
     let script = format!(
-        "pid_file={0}; [ -s \"$pid_file\" ] || pid_file={1}; if [ -s \"$pid_file\" ]; then pid=$(cat \"$pid_file\"); kill -TERM \"$pid\" 2>/dev/null || true; sleep 1; kill -KILL \"$pid\" 2>/dev/null || true; rm -f -- \"$pid_file\"; fi",
+        "kill_tree() {{ local signal=$1 target=$2 child; children=$(pgrep -P \"$target\" 2>/dev/null || true); for child in $children; do kill_tree \"$signal\" \"$child\"; done; kill -$signal \"$target\" 2>/dev/null || true; }}; pid_file={0}; [ -s \"$pid_file\" ] || pid_file={1}; if [ -s \"$pid_file\" ]; then pid=$(cat \"$pid_file\"); case \"$pid\" in ''|*[!0-9]*) ;; *) kill_tree TERM \"$pid\"; sleep 1; kill_tree KILL \"$pid\" ;; esac; rm -f -- \"$pid_file\"; fi",
         sh_quote(&pid_file),
         sh_quote(&legacy_pid_file),
     );
-    let _ = run_wsl_script(&distro, &script);
+    if let Err(error) = run_wsl_script(&distro, &script) {
+        eprintln!(
+            "warning: failed to stop WSL2 container {}: {error:#}",
+            record.id
+        );
+    }
 }
 
 #[cfg(windows)]
