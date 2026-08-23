@@ -30,6 +30,7 @@ vbox 是一个面向单机本地开发的 Docker 兼容运行时。现有 Docker
 - 使用 `HOST:CONTAINER[:ro]` 将主机目录绑定到容器，并支持只读挂载。
 - 设置容器环境变量，并覆盖镜像 entrypoint。
 - 支持 Dockerfile `USER`、`WORKDIR`、`RUN --mount`、`.dockerignore`、多阶段 `COPY` 和常用 build arg。
+- 支持常用 Compose 项目；不修改 Compose 文件即可使用 `docker compose` 或 `vbox compose`。
 - 提供常用镜像、构建、容器、volume、network、exec 的 Docker Engine 兼容 API。
 - 在 Windows 上运行 Windows 原生进程。
 - 在 Windows 上通过 vbox 管理的独立 WSL2 runtime 运行 Linux 镜像。
@@ -122,6 +123,21 @@ vbox run --volume 'C:\gitsss-data:/data' gitsss/gitsss:latest
 
 ```sh
 vbox build --tag example/app:local .
+```
+
+不改 Compose 文件，直接运行：
+
+```sh
+vbox compose -f compose.yaml up -d
+vbox compose -f compose.yaml ps
+vbox compose -f compose.yaml logs --tail=50
+vbox compose -f compose.yaml down
+```
+
+Windows 安装器提供的 `docker.exe` 别名也接受同样的命令：
+
+```powershell
+docker compose -f compose.yaml up -d
 ```
 
 如果镜像位于私有 registry，vbox 会读取 `VBOX_REGISTRY_USERNAME` 和
@@ -254,7 +270,7 @@ Windows 上运行 Linux 镜像时，端口发布使用一个小型主机侧 prox
 
 ## 兼容性边界
 
-Dockerfile、镜像、volume、容器和常用 Docker Engine API 是 vbox 的兼容契约。vbox 不提供 Docker Desktop、Swarm、Kubernetes 或多机控制面；资源限制隔离、其他 network driver、rootless 安全配置以及 Compose 的全部扩展仍取决于平台和实现。
+Dockerfile、镜像、volume、容器、常用 Compose 操作和常用 Docker Engine API 是 vbox 的兼容契约。vbox 不提供 Docker Desktop、Swarm、Kubernetes 或多机控制面；资源限制隔离、其他 network driver、rootless 安全配置以及编排平台专用的 Compose 扩展仍取决于平台和实现。
 
 将命令用于自动化前，请先执行 `vbox <subcommand> --help`。
 

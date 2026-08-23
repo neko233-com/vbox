@@ -30,6 +30,7 @@ vbox is an active local Docker-compatible runtime. Existing Dockerfiles can be b
 - Bind persistent host directories with `HOST:CONTAINER[:ro]` volume mappings.
 - Set container environment variables and override the image entrypoint.
 - Honor Dockerfile `USER`, `WORKDIR`, `RUN --mount`, `.dockerignore`, multi-stage `COPY`, and common build arguments.
+- Run common Compose projects with `docker compose` or `vbox compose` without changing the Compose file.
 - Expose a Docker Engine-compatible API for common image, build, container, volume, network, and exec workflows.
 - Run Windows-native processes on Windows.
 - Run Linux images on Windows through a separate, vbox-managed WSL2 runtime.
@@ -124,6 +125,21 @@ Build an unchanged Dockerfile without Docker:
 
 ```sh
 vbox build --tag example/app:local .
+```
+
+Run an unchanged Compose project without Docker:
+
+```sh
+vbox compose -f compose.yaml up -d
+vbox compose -f compose.yaml ps
+vbox compose -f compose.yaml logs --tail=50
+vbox compose -f compose.yaml down
+```
+
+On Windows, the installed `docker.exe` alias accepts the same command:
+
+```powershell
+docker compose -f compose.yaml up -d
 ```
 
 For a private registry, vbox reads `VBOX_REGISTRY_USERNAME` and
@@ -259,11 +275,12 @@ On Windows, port publishing for Linux images uses a small host-side proxy to con
 
 ## Compatibility boundaries
 
-The Dockerfile, image, volume, container, and common Docker Engine API paths are
-the compatibility contract. vbox does not provide Docker Desktop, Swarm,
-Kubernetes, or a multi-host control plane. Advanced Docker features such as
-resource-limit isolation, alternate network drivers, rootless security
-profiles, and every Compose extension are still platform-dependent.
+The Dockerfile, image, volume, container, common Compose actions, and common
+Docker Engine API paths are the compatibility contract. vbox does not provide
+Docker Desktop, Swarm, Kubernetes, or a multi-host control plane. Advanced
+Docker features such as resource-limit isolation, alternate network drivers,
+rootless security profiles, and orchestration-specific Compose extensions are
+still platform-dependent.
 - Linux namespace, cgroup, seccomp, AppArmor, capability, user, or filesystem isolation semantics.
 - That an image will run unchanged across operating systems.
 - `docker build` or Dockerfile builds in the current version. `vbox pull` expects an image already available in a registry.
