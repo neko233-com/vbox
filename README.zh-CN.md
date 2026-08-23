@@ -20,6 +20,10 @@ vbox 采用更小的功能范围和原生进程运行方式，目标是相较于
 
 vbox 是一个面向单机本地开发的 Docker 兼容运行时。现有 Dockerfile 可以不改直接使用 `vbox build` 构建；Windows 安装脚本默认还会在同一目录安装指向 vbox 的 `docker.exe` 别名。Swarm 等多机编排平台不在范围内。
 
+使用相同 tag 重建镜像时，vbox 会把镜像 layer digest 纳入 Windows WSL2 rootfs
+缓存键；重新创建容器会使用新的文件系统，不会复用旧 tag 的过期展开目录。
+`vbox exec` 会直接共享运行中容器的 rootfs，不会重复挂载设备或 volume 路径。
+
 ## 功能
 
 - 从 Docker Registry v2 和 OCI registry 拉取镜像。

@@ -20,6 +20,11 @@ The smaller scope and native process-based runtime are intended to reduce startu
 
 vbox is an active local Docker-compatible runtime. Existing Dockerfiles can be built without edits with `vbox build`, and the Windows installer also installs a `docker.exe` alias that points to the same binary. The runtime is intentionally single-host; orchestration platforms remain outside its scope.
 
+Rebuilding a tag with changed layer contents invalidates the managed WSL2 rootfs
+cache using the image's layer digests, so a container recreated from the same tag
+uses the new filesystem instead of a stale extracted rootfs. `vbox exec` also
+shares the live container rootfs without remounting device or volume paths.
+
 ## Features
 
 - Pull images from Docker Registry v2 and OCI registries.

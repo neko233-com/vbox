@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::store::LayerRecord;
 use crate::store::{ContainerRecord, ImageRecord};
 use anyhow::{bail, Context, Result};
 #[cfg(windows)]
@@ -376,7 +378,10 @@ impl<'a> Runtime<'a> {
     }
 
     fn start_port_proxies(&self) -> Result<Vec<u32>> {
-        if !(cfg!(windows) && self.record.image_os == "linux") {
+        // The running container already owns its host port proxies. Starting
+        // a second set for `docker exec` can bind-fail and, on Windows, make
+        // cleanup target the live container's proxy process tree.
+        if self.is_exec || !(cfg!(windows) && self.record.image_os == "linux") {
             return Ok(Vec::new());
         }
         #[cfg(windows)]
@@ -678,7 +683,14 @@ fn proxy_connection(mut incoming: TcpStream, connect: &str) -> Result<()> {
 #[cfg(windows)]
 impl<'a> Runtime<'a> {
     fn build_wsl_command(&self) -> Result<BuiltCommand> {
-        let (distro, rootfs) = self.prepare_wsl_rootfs()?;
+        let distro = wsl_distro()?;
+        let rootfs = if self.is_exec {
+            // `exec` targets an already-running container. Preparing or
+            // replacing its rootfs would race its live mount namespace.
+            format!("/var/lib/vbox/containers/{}/rootfs", self.record.id)
+        } else {
+            self.prepare_wsl_rootfs()?.1
+        };
         let mut command = Command::new("wsl.exe");
         command.args(["-d", &distro, "--user", "root", "--cd", "/", "--", "env"]);
         let mut has_path = false;
@@ -710,7 +722,10 @@ impl<'a> Runtime<'a> {
         let pid_file = format!("{container_dir}/pid");
         let mut volume_setup = String::new();
         let mut volume_cleanup = String::new();
-        if !self.record.volumes.is_empty() {
+        // An exec shares the live container rootfs and its mount namespace in
+        // the managed WSL distro. Re-mounting device or volume paths here can
+        // race the running container and leaves busy mounts behind.
+        if !self.is_exec && !self.record.volumes.is_empty() {
             let mount_root = wsl_mount_root(&distro)?;
             for volume in &self.record.volumes {
                 let (host, host_setup) =
@@ -756,17 +771,23 @@ impl<'a> Runtime<'a> {
         }
         let proc_target = format!("{rootfs}/proc");
         let dev_target = format!("{rootfs}/dev");
-        let runtime_setup = format!(
-            "mkdir -p {proc} {dev}/pts {dev}/shm\nmount -t proc proc {proc}\nfor device in null zero random urandom tty; do rm -rf {dev}/$device; touch {dev}/$device; mount --bind /dev/$device {dev}/$device; done\nrm -rf {dev}/pts; mkdir -p {dev}/pts; mount --bind /dev/pts {dev}/pts\nrm -rf {dev}/shm; mkdir -p {dev}/shm; mount -t tmpfs tmpfs {dev}/shm\nrm -rf {dev}/ptmx; ln -s pts/ptmx {dev}/ptmx\n",
-            proc = sh_quote(&proc_target),
-            dev = sh_quote(&dev_target),
-        );
-        let runtime_cleanup = format!(
-            "cleanup() {{\n  umount -l -- {dev}/shm 2>/dev/null || true\n  umount -l -- {dev}/pts 2>/dev/null || true\n  for device in null zero random urandom tty; do umount -l -- {dev}/$device 2>/dev/null || true; done\n  umount -l -- {proc} 2>/dev/null || true\n{volume_cleanup}}}\ntrap cleanup EXIT\n",
-            proc = sh_quote(&proc_target),
-            dev = sh_quote(&dev_target),
-            volume_cleanup = volume_cleanup
-        );
+        let (runtime_setup, runtime_cleanup) = if self.is_exec {
+            (String::new(), String::new())
+        } else {
+            (
+                format!(
+                    "mkdir -p {proc} {dev}/pts {dev}/shm\nmount -t proc proc {proc}\nfor device in null zero random urandom tty; do rm -rf {dev}/$device; touch {dev}/$device; mount --bind /dev/$device {dev}/$device; done\nrm -rf {dev}/pts; mkdir -p {dev}/pts; mount --bind /dev/pts {dev}/pts\nrm -rf {dev}/shm; mkdir -p {dev}/shm; mount -t tmpfs tmpfs {dev}/shm\nrm -rf {dev}/ptmx; ln -s pts/ptmx {dev}/ptmx\n",
+                    proc = sh_quote(&proc_target),
+                    dev = sh_quote(&dev_target),
+                ),
+                format!(
+                    "cleanup() {{\n  umount -l -- {dev}/shm 2>/dev/null || true\n  umount -l -- {dev}/pts 2>/dev/null || true\n  for device in null zero random urandom tty; do umount -l -- {dev}/$device 2>/dev/null || true; done\n  umount -l -- {proc} 2>/dev/null || true\n{volume_cleanup}}}\ntrap cleanup EXIT\n",
+                    proc = sh_quote(&proc_target),
+                    dev = sh_quote(&dev_target),
+                    volume_cleanup = volume_cleanup
+                ),
+            )
+        };
         let command_prefix = if self.record.volumes.is_empty() || !self.is_exec {
             "exec"
         } else {
@@ -819,7 +840,10 @@ impl<'a> Runtime<'a> {
     fn prepare_wsl_rootfs(&self) -> Result<(String, String)> {
         let distro = wsl_distro()?;
         let mount_root = wsl_mount_root(&distro)?;
-        let image_id = safe_component(&self.record.image_digest);
+        let image_id = safe_component(&image_rootfs_cache_key(
+            &self.record.image_digest,
+            &self.record.image_layers,
+        ));
         let image_root = format!("/var/lib/vbox/images/{image_id}/rootfs");
         let image_ready = format!("/var/lib/vbox/images/{image_id}/.ready");
         let container_root = format!("/var/lib/vbox/containers/{}/rootfs", self.record.id);
@@ -1117,6 +1141,16 @@ fn safe_component(value: &str) -> String {
 }
 
 #[cfg(windows)]
+fn image_rootfs_cache_key(image_digest: &str, layers: &[LayerRecord]) -> String {
+    let mut key = image_digest.to_owned();
+    for layer in layers {
+        key.push(':');
+        key.push_str(&layer.digest);
+    }
+    key
+}
+
+#[cfg(windows)]
 fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
@@ -1180,5 +1214,27 @@ mod tests {
     #[test]
     fn accepts_ready_wsl_status() {
         assert!(super::wsl_status_is_ready(true, "Default Version: 2"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn image_rootfs_cache_key_includes_layer_content() {
+        let first = super::LayerRecord {
+            digest: "sha256:first".into(),
+            media_type: "application/vnd.docker.image.rootfs.diff.tar".into(),
+            size: 1,
+            blob: PathBuf::from("first"),
+        };
+        let second = super::LayerRecord {
+            digest: "sha256:second".into(),
+            media_type: first.media_type.clone(),
+            size: 2,
+            blob: PathBuf::from("second"),
+        };
+
+        assert_ne!(
+            super::image_rootfs_cache_key("sha256:config", &[first]),
+            super::image_rootfs_cache_key("sha256:config", &[second])
+        );
     }
 }
