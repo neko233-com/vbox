@@ -110,6 +110,15 @@ enum Command {
     Ps {
         #[arg(short, long)]
         all: bool,
+        /// Print container IDs only.
+        #[arg(short = 'q', long)]
+        quiet: bool,
+        /// Filter containers by name, status, ancestor image, or ID.
+        #[arg(long = "filter")]
+        filter: Vec<String>,
+        /// Format output using common Docker placeholders.
+        #[arg(long)]
+        format: Option<String>,
     },
     /// Show image or container metadata.
     Inspect { target: String },
@@ -314,7 +323,12 @@ fn run() -> Result<()> {
             println!("{}", record.id);
         }),
         Command::Run(args) => create_container(&store, args, true).map(|_| ()),
-        Command::Ps { all } => list_containers(&store, all),
+        Command::Ps {
+            all,
+            quiet,
+            filter,
+            format,
+        } => list_containers_with_options(&store, all, quiet, &filter, format.as_deref()),
         Command::Inspect { target } => inspect(&store, &target),
         Command::Start { name } => start_container(&store, &name),
         Command::Stop { name } => stop_container(&store, &name),
@@ -776,7 +790,19 @@ fn monitor_detached_container(
 }
 
 pub(crate) fn list_containers(store: &Store, all: bool) -> Result<()> {
-    println!("CONTAINER ID\tNAME\tIMAGE\tSTATUS\tCOMMAND");
+    list_containers_with_options(store, all, false, &[], None)
+}
+
+fn list_containers_with_options(
+    store: &Store,
+    all: bool,
+    quiet: bool,
+    filters: &[String],
+    format: Option<&str>,
+) -> Result<()> {
+    if !quiet && format.is_none() {
+        println!("CONTAINER ID\tNAME\tIMAGE\tSTATUS\tCOMMAND");
+    }
     for mut record in store.list_containers()? {
         if record.status == "running"
             && record.pid.is_some()
@@ -788,7 +814,14 @@ pub(crate) fn list_containers(store: &Store, all: bool) -> Result<()> {
             record.proxy_pids.clear();
             store.save_container(&record)?;
         }
-        if all || record.status == "running" {
+        if !(all || record.status == "running") || !matches_container_filters(&record, filters) {
+            continue;
+        }
+        if quiet {
+            println!("{}", &record.id[..12.min(record.id.len())]);
+        } else if let Some(format) = format {
+            println!("{}", format_container(&record, format));
+        } else {
             println!(
                 "{}\t{}\t{}\t{}\t{}",
                 &record.id[..12.min(record.id.len())],
@@ -800,6 +833,33 @@ pub(crate) fn list_containers(store: &Store, all: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn matches_container_filters(record: &ContainerRecord, filters: &[String]) -> bool {
+    filters.iter().all(|filter| {
+        let Some((key, value)) = filter.split_once('=') else {
+            return false;
+        };
+        let value = value.trim_start_matches('/');
+        match key {
+            "name" => record
+                .name
+                .contains(value.trim_matches('^').trim_end_matches('$')),
+            "status" => record.status == value,
+            "ancestor" => record.image == value || record.image.starts_with(&format!("{value}:")),
+            "id" => record.id.starts_with(value),
+            _ => false,
+        }
+    })
+}
+
+fn format_container(record: &ContainerRecord, format: &str) -> String {
+    format
+        .replace("{{.ID}}", &record.id[..12.min(record.id.len())])
+        .replace("{{.Image}}", &record.image)
+        .replace("{{.Names}}", &record.name)
+        .replace("{{.Status}}", &record.status)
+        .replace("{{.Command}}", &record.command.join(" "))
 }
 
 fn inspect(store: &Store, target: &str) -> Result<()> {
@@ -816,14 +876,42 @@ fn inspect(store: &Store, target: &str) -> Result<()> {
 }
 
 fn exec_container(store: &Store, name: &str, command: Vec<String>) -> Result<()> {
+    exec_container_with_options(store, name, command, &[], None, None)
+}
+
+fn exec_container_with_options(
+    store: &Store,
+    name: &str,
+    command: Vec<String>,
+    environment: &[String],
+    workdir: Option<String>,
+    user: Option<String>,
+) -> Result<()> {
     if command.is_empty() {
         bail!("exec requires a command");
     }
-    let record = store
+    let mut record = store
         .find_container(name)?
         .with_context(|| format!("container not found: {name}"))?;
     if record.status != "running" {
         bail!("container is not running: {name}");
+    }
+    for value in environment {
+        let key = value
+            .split_once('=')
+            .map(|(key, _)| key)
+            .filter(|key| !key.is_empty())
+            .with_context(|| format!("invalid exec environment variable: {value}"))?;
+        record
+            .env
+            .retain(|item| !item.starts_with(&format!("{key}=")));
+        record.env.push(value.clone());
+    }
+    if workdir.is_some() {
+        record.workdir = workdir;
+    }
+    if user.is_some() {
+        record.user = user;
     }
     let runtime = Runtime::new_with_command(&record, command)?;
     let status = runtime.run_foreground()?;
@@ -945,6 +1033,7 @@ fn compose_project(
         "up" => compose_up(store, &project, args),
         "down" => compose_down(store, &project, args),
         "ps" => list_containers(store, true),
+        "exec" => compose_exec(store, &project, args),
         "logs" => compose_logs(store, &project, args),
         "start" => compose_action(store, &project, args, start_container),
         "stop" => compose_action(store, &project, args, stop_container),
@@ -953,9 +1042,66 @@ fn compose_project(
             compose_action(store, &project, args, start_container)
         }
         other => bail!(
-            "unsupported Compose action `{other}`; supported actions: build, config, down, logs, pull, ps, restart, start, stop, up"
+            "unsupported Compose action `{other}`; supported actions: build, config, down, exec, logs, pull, ps, restart, start, stop, up"
         ),
     }
+}
+
+fn compose_exec(store: &Store, project: &compose::ComposeProject, args: &[String]) -> Result<()> {
+    let mut environment = Vec::new();
+    let mut workdir = None;
+    let mut user = None;
+    let mut positionals = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-T" | "--no-TTY" | "-i" | "--interactive" => index += 1,
+            "-e" | "--env" => {
+                let value = args
+                    .get(index + 1)
+                    .context("Compose exec --env requires KEY=VALUE")?;
+                environment.push(value.clone());
+                index += 2;
+            }
+            "-w" | "--workdir" => {
+                workdir = Some(
+                    args.get(index + 1)
+                        .context("Compose exec --workdir requires a path")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "-u" | "--user" => {
+                user = Some(
+                    args.get(index + 1)
+                        .context("Compose exec --user requires a user")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--" => {
+                positionals.extend(args[index + 1..].iter().cloned());
+                break;
+            }
+            value if value.starts_with('-') => {
+                bail!("unsupported Compose exec option `{value}`")
+            }
+            value => {
+                positionals.push(value.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let service = positionals
+        .first()
+        .context("Compose exec requires a service and command")?;
+    let command = positionals[1..].to_vec();
+    let service = project
+        .services
+        .get(service)
+        .context("Compose exec service not found")?;
+    let container_name = compose_container_name(project, &positionals[0], service);
+    exec_container_with_options(store, &container_name, command, &environment, workdir, user)
 }
 
 fn resolve_compose_file(file: &PathBuf, project_directory: Option<&std::path::Path>) -> PathBuf {

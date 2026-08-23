@@ -36,6 +36,7 @@ shares the live container rootfs without remounting device or volume paths.
 - Set container environment variables and override the image entrypoint.
 - Honor Dockerfile `USER`, `WORKDIR`, `RUN --mount`, `.dockerignore`, multi-stage `COPY`, and common build arguments.
 - Run common Compose projects with `docker compose` or `vbox compose` without changing the Compose file.
+- Support common Docker automation flags such as `docker ps -q --filter ... --format ...` and `docker compose exec` with environment, workdir, and user overrides.
 - Expose a Docker Engine-compatible API for common image, build, container, volume, network, and exec workflows.
 - Run Windows-native processes on Windows.
 - Run Linux images on Windows through a separate, vbox-managed WSL2 runtime.

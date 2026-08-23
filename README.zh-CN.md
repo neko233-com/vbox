@@ -35,6 +35,7 @@ vbox 是一个面向单机本地开发的 Docker 兼容运行时。现有 Docker
 - 设置容器环境变量，并覆盖镜像 entrypoint。
 - 支持 Dockerfile `USER`、`WORKDIR`、`RUN --mount`、`.dockerignore`、多阶段 `COPY` 和常用 build arg。
 - 支持常用 Compose 项目；不修改 Compose 文件即可使用 `docker compose` 或 `vbox compose`。
+- 支持常见自动化参数，例如 `docker ps -q --filter ... --format ...`，以及带环境变量、工作目录和用户覆盖的 `docker compose exec`。
 - 提供常用镜像、构建、容器、volume、network、exec 的 Docker Engine 兼容 API。
 - 在 Windows 上运行 Windows 原生进程。
 - 在 Windows 上通过 vbox 管理的独立 WSL2 runtime 运行 Linux 镜像。
