@@ -26,6 +26,7 @@ pub(crate) struct ComposeService {
     pub entrypoint: Option<Vec<String>>,
     pub command: Vec<String>,
     pub depends_on: Vec<String>,
+    pub restart: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +138,9 @@ fn parse_service(map: &Mapping, directory: &Path) -> Result<ComposeService> {
     service.entrypoint = parse_command(map.get(Value::String("entrypoint".into())))?;
     service.command = parse_command(map.get(Value::String("command".into())))?.unwrap_or_default();
     service.depends_on = parse_depends_on(map.get(Value::String("depends_on".into())))?;
+    service.restart = map
+        .get(Value::String("restart".into()))
+        .and_then(scalar_string);
     service.build = parse_build(map.get(Value::String("build".into())), directory)?;
     if service.image.is_none() && service.build.is_none() {
         bail!("Compose service has neither image nor build");
@@ -461,6 +465,7 @@ services:
   app:
     image: example/app:latest
     container_name: app
+    restart: unless-stopped
     environment:
       PORT: "3000"
     ports:
@@ -487,6 +492,7 @@ volumes:
         assert!(app.volumes[0].named);
         assert!(app.volumes[1].read_only);
         assert_eq!(app.depends_on, vec!["db"]);
+        assert_eq!(app.restart.as_deref(), Some("unless-stopped"));
     }
 
     #[test]

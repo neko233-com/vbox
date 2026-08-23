@@ -166,6 +166,9 @@ pub(crate) struct ContainerArgs {
     /// Remove the container after it exits.
     #[arg(long = "rm")]
     pub(crate) auto_remove: bool,
+    /// Restart policy, such as no, always, unless-stopped, or on-failure.
+    #[arg(long = "restart")]
+    pub(crate) restart: Option<String>,
     /// Assign a name.
     #[arg(long)]
     pub(crate) name: Option<String>,
@@ -631,6 +634,7 @@ pub(crate) fn create_container(
     );
     record.detach = args.detach;
     record.auto_remove = args.auto_remove;
+    record.restart_policy = args.restart;
     store.save_container(&record)?;
     if start {
         start_record(store, record)
@@ -669,16 +673,12 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
         record.status = "running".into();
         record.exit_code = None;
         store.save_container(&record)?;
-        if record.auto_remove {
-            let mut child = spawned.child;
+        if record.auto_remove || restart_policy_enabled(&record) {
+            let child = spawned.child;
             let store = store.clone();
-            let name = record.name.clone();
+            let monitor_record = record.clone();
             std::thread::spawn(move || {
-                let _ = child.wait();
-                if let Ok(Some(record)) = store.find_container(&name) {
-                    Runtime::remove_record_storage(&record);
-                    let _ = store.remove_container(&record);
-                }
+                monitor_detached_container(store, monitor_record, child);
             });
         }
         println!("{}", record.id);
@@ -700,6 +700,78 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
             bail!("container exited with status {}", status);
         }
         Ok(record)
+    }
+}
+
+fn restart_policy_enabled(record: &ContainerRecord) -> bool {
+    record
+        .restart_policy
+        .as_deref()
+        .map(|value| !value.is_empty() && value != "no")
+        .unwrap_or(false)
+}
+
+fn restart_after_exit(policy: &str, success: bool, attempts: u32) -> bool {
+    if policy == "always" || policy == "unless-stopped" {
+        return true;
+    }
+    if policy == "on-failure" {
+        return !success;
+    }
+    if let Some(limit) = policy
+        .strip_prefix("on-failure:")
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        return !success && attempts < limit;
+    }
+    false
+}
+
+fn monitor_detached_container(
+    store: Store,
+    mut record: ContainerRecord,
+    mut child: std::process::Child,
+) {
+    let mut attempts = 0;
+    loop {
+        let Ok(status) = child.wait() else { return };
+        let Ok(Some(current)) = store.find_container(&record.name) else {
+            return;
+        };
+        if current.status != "running" {
+            return;
+        }
+        record = current;
+        record.status = "exited".into();
+        record.pid = None;
+        record.proxy_pids.clear();
+        record.exit_code = status.code();
+        if record.auto_remove {
+            Runtime::remove_record_storage(&record);
+            let _ = store.remove_container(&record);
+            return;
+        }
+        let policy = record.restart_policy.clone().unwrap_or_default();
+        if !restart_after_exit(&policy, status.success(), attempts) {
+            let _ = store.save_container(&record);
+            return;
+        }
+        attempts += 1;
+        let _ = store.save_container(&record);
+        std::thread::sleep(Duration::from_millis(250));
+        record.status = "created".into();
+        let Ok(spawned) = Runtime::new(&record).and_then(|runtime| runtime.spawn_detached()) else {
+            let _ = store.save_container(&record);
+            return;
+        };
+        record.pid = Some(spawned.child.id());
+        record.proxy_pids = spawned.proxy_pids;
+        record.status = "running".into();
+        record.exit_code = None;
+        if store.save_container(&record).is_err() {
+            return;
+        }
+        child = spawned.child;
     }
 }
 
@@ -765,6 +837,9 @@ pub(crate) fn stop_container(store: &Store, name: &str) -> Result<()> {
     let mut record = store
         .find_container(name)?
         .with_context(|| format!("container not found: {name}"))?;
+    let mut stopping = record.clone();
+    stopping.status = "stopped".into();
+    store.save_container(&stopping)?;
     Runtime::stop_record(&record)?;
     record.status = "exited".into();
     record.pid = None;
@@ -792,6 +867,9 @@ pub(crate) fn remove_container(store: &Store, name: &str, force: bool) -> Result
         bail!("container is running; pass --force or run `vbox stop {name}`");
     }
     if record.status == "running" {
+        let mut stopping = record.clone();
+        stopping.status = "stopped".into();
+        store.save_container(&stopping)?;
         Runtime::stop_record(&record)?;
     }
     Runtime::remove_record_storage(&record);
@@ -952,6 +1030,7 @@ fn compose_up(store: &Store, project: &compose::ComposeProject, args: &[String])
             ContainerArgs {
                 detach: true,
                 auto_remove: false,
+                restart: service.restart.clone(),
                 name: Some(container_name.clone()),
                 env: service.environment.clone(),
                 workdir: service.workdir.clone(),

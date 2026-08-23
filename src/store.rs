@@ -63,6 +63,8 @@ pub struct ContainerRecord {
     #[serde(default)]
     pub auto_remove: bool,
     #[serde(default)]
+    pub restart_policy: Option<String>,
+    #[serde(default)]
     pub ports: Vec<PortMapping>,
     #[serde(default)]
     pub volumes: Vec<VolumeMapping>,
@@ -343,6 +345,7 @@ impl ContainerRecord {
             exit_code: None,
             detach: false,
             auto_remove: false,
+            restart_policy: None,
             ports,
             volumes,
             proxy_pids: Vec::new(),
