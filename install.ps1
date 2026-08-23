@@ -4,6 +4,7 @@ param(
     [switch]$NoPathUpdate,
     [switch]$SkipBuild,
     [switch]$SkipWslSetup,
+    [switch]$NoDockerAlias,
     [switch]$Help
 )
 
@@ -15,13 +16,14 @@ function Show-Usage {
 vbox installer
 
 Usage:
-  .\install.ps1 [-InstallDir <dir>] [-NoPathUpdate] [-SkipBuild] [-SkipWslSetup]
+  .\install.ps1 [-InstallDir <dir>] [-NoPathUpdate] [-SkipBuild] [-SkipWslSetup] [-NoDockerAlias]
 
 Options:
   -InstallDir     Destination for vbox.exe. Default: %LOCALAPPDATA%\vbox\bin
   -NoPathUpdate   Do not add destination to the current user's PATH.
   -SkipBuild      Reuse an existing target\release\vbox.exe.
   -SkipWslSetup   Do not request the one-time WSL2 feature installation.
+  -NoDockerAlias  Do not install docker.exe as a vbox-compatible command alias.
   -Help           Show this help.
 '@ | Write-Host
 }
@@ -158,6 +160,11 @@ if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $destination = Join-Path $InstallDir 'vbox.exe'
 Copy-Item -LiteralPath $source -Destination $destination -Force
+if (-not $NoDockerAlias) {
+    $dockerAlias = Join-Path $InstallDir 'docker.exe'
+    Copy-Item -LiteralPath $source -Destination $dockerAlias -Force
+    Write-Host "Installed Docker-compatible command alias: $dockerAlias"
+}
 
 if (-not $NoPathUpdate) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -175,4 +182,4 @@ if (-not $NoPathUpdate) {
 }
 
 Write-Host "Installed vbox.exe: $destination"
-Write-Host 'Open a new PowerShell window before running: vbox --help'
+Write-Host 'Open a new PowerShell window before running: vbox --help (or docker --help)'

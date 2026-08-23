@@ -1,0 +1,1 @@
+vbox Dockerfile compatibility fixture.

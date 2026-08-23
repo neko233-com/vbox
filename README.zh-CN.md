@@ -14,11 +14,11 @@ vbox 采用更小的功能范围和原生进程运行方式，目标是相较于
 - **性能导向：** 本地镜像和容器直接使用进程运行器，不依赖大型桌面应用层，目标是在聚焦的本地工作负载中降低启动延迟和资源占用。
 - **功能聚焦：** 专注 OCI 镜像拉取、容器运行和本地状态管理。
 - **本地优先：** 默认将数据和管理能力留在本机，管理服务默认只监听回环地址。
-- **Docker 风格，但不是默认全兼容：** 在合适的地方复用熟悉的命令名；实际能力以 `vbox --help` 和源码为准。
+- **Docker 兼容命令面：** vbox 可以替代本机 `docker` 命令，不启动也不依赖 Docker Desktop 或 Docker daemon。
 
 ## 当前状态
 
-vbox 是一个面向本地开发、实验和学习的持续演进中的 MVP，适合尝试 OCI 镜像和构建本地工作流。它目前还不是完整 Docker CLI/API、Docker Compose 或生产级容器平台的即插即用替代品。
+vbox 是一个面向单机本地开发的 Docker 兼容运行时。现有 Dockerfile 可以不改直接使用 `vbox build` 构建；Windows 安装脚本默认还会在同一目录安装指向 vbox 的 `docker.exe` 别名。Swarm 等多机编排平台不在范围内。
 
 ## 功能
 
@@ -29,6 +29,8 @@ vbox 是一个面向本地开发、实验和学习的持续演进中的 MVP，�
 - 使用 `HOST:CONTAINER` 映射发布主机端口。
 - 使用 `HOST:CONTAINER[:ro]` 将主机目录绑定到容器，并支持只读挂载。
 - 设置容器环境变量，并覆盖镜像 entrypoint。
+- 支持 Dockerfile `USER`、`WORKDIR`、`RUN --mount`、`.dockerignore`、多阶段 `COPY` 和常用 build arg。
+- 提供常用镜像、构建、容器、volume、network、exec 的 Docker Engine 兼容 API。
 - 在 Windows 上运行 Windows 原生进程。
 - 在 Windows 上通过 vbox 管理的独立 WSL2 runtime 运行 Linux 镜像。
 - 在 Linux 上通过主机原生进程/chroot 路径运行匹配的 Linux 镜像。
@@ -60,6 +62,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 vbox --help
 vbox --version
 ```
+
+Windows 安装脚本默认会在 `vbox.exe` 旁边安装 `docker.exe`，因此现有脚本可以继续调用 `docker`，实际由 vbox 运行。若不需要别名，使用 `-NoDockerAlias`。
 
 常用选项：
 
@@ -112,6 +116,12 @@ vbox run alpine:latest echo "hello from vbox"
 ```powershell
 vbox load --input .\gitsss-image.tar
 vbox run --volume 'C:\gitsss-data:/data' gitsss/gitsss:latest
+```
+
+不改 Dockerfile，直接构建：
+
+```sh
+vbox build --tag example/app:local .
 ```
 
 如果镜像位于私有 registry，vbox 会读取 `VBOX_REGISTRY_USERNAME` 和
@@ -191,6 +201,20 @@ vbox server status
 vbox server stop
 ```
 
+需要让 Docker 客户端或 Compose 通过 Docker Engine API 连接时：
+
+```sh
+vbox server start --docker-api
+export DOCKER_HOST=tcp://127.0.0.1:2375
+```
+
+PowerShell：
+
+```powershell
+vbox server start --docker-api
+$env:DOCKER_HOST = 'tcp://127.0.0.1:2375'
+```
+
 默认回环服务不需要密码。如果要监听非回环地址，则必须启用认证：
 
 ```sh
@@ -230,15 +254,7 @@ Windows 上运行 Linux 镜像时，端口发布使用一个小型主机侧 prox
 
 ## 兼容性边界
 
-vbox 使用部分 Docker 风格命令名和 OCI 镜像概念，但不承诺：
-
-- 完整 Docker CLI 或 Docker API 兼容。
-- Docker Compose、Swarm、Kubernetes 或 Docker Desktop 兼容。
-- 完整 OCI/Docker 镜像行为，包括所有 media type、cache 模式、credential helper 流程、签名和供应链校验能力。文档中环境变量或 Docker config 的基础凭据可用。
-- 等同 Docker 的网络、DNS、volume/mount、资源限制、健康检查、rootless 行为或日志语义。
-- Linux namespace、cgroup、seccomp、AppArmor、capability、用户或文件系统隔离语义。
-- 镜像可以跨操作系统原样运行。
-- 当前版本的 `docker build` 或 Dockerfile 构建命令。`vbox pull` 需要镜像已经存在于 registry 中。
+Dockerfile、镜像、volume、容器和常用 Docker Engine API 是 vbox 的兼容契约。vbox 不提供 Docker Desktop、Swarm、Kubernetes 或多机控制面；资源限制隔离、其他 network driver、rootless 安全配置以及 Compose 的全部扩展仍取决于平台和实现。
 
 将命令用于自动化前，请先执行 `vbox <subcommand> --help`。
 

@@ -4,15 +4,18 @@ use crate::store::Store;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use flate2::read::GzDecoder;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tar::Archive;
 
 type HmacSha256 = Hmac<Sha256>;
 const JWT_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
@@ -184,7 +187,9 @@ fn docker_api_request(
     }
     let path = docker_api_path(&request.path);
     match (request.method.as_str(), path.as_str()) {
-        ("GET", "/_ping") => respond(stream, 200, "text/plain; charset=utf-8", "OK"),
+        ("GET", "/_ping") | ("HEAD", "/_ping") => {
+            respond(stream, 200, "text/plain; charset=utf-8", "OK")
+        }
         ("GET", "/version") => respond_json(
             stream,
             200,
@@ -204,6 +209,7 @@ fn docker_api_request(
         ("GET", "/images/json") => docker_images(stream, store),
         ("POST", "/images/create") => docker_pull(stream, request),
         ("POST", "/images/load") => docker_load(stream, store, request),
+        ("POST", "/build") => docker_build(stream, store, request),
         ("GET", "/containers/json") => docker_containers(stream, store, request),
         ("POST", "/containers/create") => docker_create(stream, store, request),
         ("GET", "/volumes") => docker_volumes(stream, store),
@@ -215,6 +221,7 @@ fn docker_api_request(
         _ if path.starts_with("/containers/") => {
             docker_container_action(stream, store, request, &path)
         }
+        _ if path.starts_with("/exec/") => docker_exec_action(stream, store, request, &path),
         _ if path.starts_with("/volumes/") => docker_volume_action(stream, store, request, &path),
         _ if path.starts_with("/networks/") => docker_network_action(stream, store, request, &path),
         _ => respond_json(
@@ -365,6 +372,102 @@ fn docker_load(stream: &mut TcpStream, store: &Store, request: &Request) -> Resu
             json!({ "message": format!("image load failed: {error:#}") }),
         ),
     }
+}
+
+fn docker_build(stream: &mut TcpStream, store: &Store, request: &Request) -> Result<()> {
+    let tag = request
+        .query
+        .get("t")
+        .or_else(|| request.query.get("tag"))
+        .filter(|value| !value.is_empty())
+        .context("build tag is required (use ?t=repository:tag)")?;
+    if request.body.is_empty() {
+        return respond_json(stream, 400, json!({ "message": "build context is empty" }));
+    }
+    let context = std::env::temp_dir().join(format!("vbox-docker-build-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&context)?;
+    let result = (|| -> Result<crate::store::ImageRecord> {
+        if request.body.starts_with(&[0x1f, 0x8b]) {
+            extract_build_context(GzDecoder::new(Cursor::new(&request.body)), &context)?;
+        } else {
+            extract_build_context(Cursor::new(&request.body), &context)?;
+        }
+        let dockerfile = request
+            .query
+            .get("dockerfile")
+            .map(|value| percent_decode(value))
+            .unwrap_or_else(|| "Dockerfile".into());
+        let dockerfile = safe_context_path(&context, &dockerfile)?;
+        let build_args = request
+            .query
+            .get("buildargs")
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            .and_then(|value| value.as_object().cloned())
+            .map(|values| {
+                values
+                    .into_iter()
+                    .filter_map(|(key, value)| value.as_str().map(|value| format!("{key}={value}")))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        crate::builder::build(store, &context, &dockerfile, tag, &build_args)
+    })();
+    let _ = fs::remove_dir_all(&context);
+    match result {
+        Ok(image) => respond(
+            stream,
+            200,
+            "application/json",
+            &format!(
+                "{{\"stream\":\"Successfully built {}\\n\"}}\n",
+                image.reference
+            ),
+        ),
+        Err(error) => respond_json(
+            stream,
+            500,
+            json!({ "message": format!("build failed: {error:#}") }),
+        ),
+    }
+}
+
+fn extract_build_context<R: Read>(reader: R, destination: &Path) -> Result<()> {
+    let mut archive = Archive::new(reader);
+    for item in archive.entries()? {
+        let mut entry = item?;
+        let path = entry.path()?.into_owned();
+        let relative = path.strip_prefix("./").unwrap_or(&path);
+        if relative == Path::new(".") || relative.as_os_str().is_empty() {
+            continue;
+        }
+        let relative = safe_context_relative(relative)?;
+        entry.unpack(destination.join(relative))?;
+    }
+    Ok(())
+}
+
+fn safe_context_path(root: &Path, value: &str) -> Result<PathBuf> {
+    let relative = safe_context_relative(Path::new(value))?;
+    let path = root.join(relative);
+    if !path.exists() {
+        bail!("Dockerfile not found in build context: {value}");
+    }
+    Ok(path)
+}
+
+fn safe_context_relative(path: &Path) -> Result<PathBuf> {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(value) => result.push(value),
+            std::path::Component::CurDir => {}
+            _ => bail!("build context path escapes the context: {}", path.display()),
+        }
+    }
+    if result.as_os_str().is_empty() {
+        bail!("build context path is empty");
+    }
+    Ok(result)
 }
 
 fn docker_containers(stream: &mut TcpStream, store: &Store, request: &Request) -> Result<()> {
@@ -543,6 +646,11 @@ fn docker_create(stream: &mut TcpStream, store: &Store, request: &Request) -> Re
             args.extend(["--workdir".into(), workdir.to_owned()]);
         }
     }
+    if let Some(user) = body.get("User").and_then(Value::as_str) {
+        if !user.is_empty() {
+            args.extend(["--user".into(), user.to_owned()]);
+        }
+    }
     if let Some(entrypoint) = body.get("Entrypoint").and_then(Value::as_array) {
         if let Some(value) = entrypoint.first().and_then(Value::as_str) {
             args.extend(["--entrypoint".into(), value.to_owned()]);
@@ -593,6 +701,7 @@ fn docker_container_action(
     };
     match (request.method.as_str(), action) {
         ("GET", "json") => respond_json(stream, 200, docker_container_inspect(&container)),
+        ("POST", "exec") => docker_exec_create(stream, store, request, &target),
         ("GET", "logs") => {
             let body = if container.log_path.exists() {
                 fs::read_to_string(container.log_path)?
@@ -641,6 +750,79 @@ fn docker_container_action(
     }
 }
 
+fn docker_exec_create(
+    stream: &mut TcpStream,
+    store: &Store,
+    request: &Request,
+    container: &str,
+) -> Result<()> {
+    let body: Value =
+        serde_json::from_slice(&request.body).context("invalid exec configuration")?;
+    let command = json_strings(&body, "Cmd");
+    if command.is_empty() {
+        return respond_json(stream, 400, json!({ "message": "Cmd is required" }));
+    }
+    let Some(record) = store.find_container(container)? else {
+        return respond_json(stream, 404, json!({ "message": "No such container" }));
+    };
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let root = store.root().join("exec");
+    fs::create_dir_all(&root)?;
+    fs::write(
+        root.join(format!("{id}.json")),
+        serde_json::to_vec(&json!({ "container": record.name, "command": command }))?,
+    )?;
+    respond_json(stream, 201, json!({ "Id": id }))
+}
+
+fn docker_exec_action(
+    stream: &mut TcpStream,
+    store: &Store,
+    request: &Request,
+    path: &str,
+) -> Result<()> {
+    let mut parts = path.trim_start_matches("/exec/").split('/');
+    let id = percent_decode(parts.next().unwrap_or_default());
+    let action = parts.next().unwrap_or_default();
+    let file = store
+        .root()
+        .join("exec")
+        .join(format!("{}.json", safe_component(&id)));
+    if !file.exists() {
+        return respond_json(stream, 404, json!({ "message": "No such exec instance" }));
+    }
+    let body: Value = serde_json::from_slice(&fs::read(&file)?)?;
+    match (request.method.as_str(), action) {
+        ("GET", "json") => respond_json(
+            stream,
+            200,
+            json!({ "ID": id, "Running": false, "ExitCode": 0, "Pid": 0 }),
+        ),
+        ("POST", "start") => {
+            let container = body
+                .get("container")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let command = json_strings(&body, "command");
+            let mut args = vec!["exec".to_owned(), container.to_owned()];
+            args.extend(command);
+            let output = run_vbox_command_owned(&args);
+            let text = format!(
+                "{}{}",
+                output["stdout"].as_str().unwrap_or_default(),
+                output["stderr"].as_str().unwrap_or_default()
+            );
+            respond(
+                stream,
+                if output["ok"] == true { 200 } else { 409 },
+                "application/vnd.docker.raw-stream",
+                &text,
+            )
+        }
+        _ => respond_json(stream, 404, json!({ "message": "unsupported exec action" })),
+    }
+}
+
 fn docker_container_command(
     stream: &mut TcpStream,
     action: &str,
@@ -678,8 +860,8 @@ fn docker_image_inspect(image: &crate::store::ImageRecord) -> Value {
         "RepoTags": [image.reference],
         "RepoDigests": [format!("{}@{}", image.reference, image.digest)],
         "Created": "1970-01-01T00:00:00Z",
-        "ContainerConfig": { "Entrypoint": image.entrypoint, "Cmd": image.cmd, "Env": image.env, "WorkingDir": image.workdir },
-        "Config": { "Entrypoint": image.entrypoint, "Cmd": image.cmd, "Env": image.env, "WorkingDir": image.workdir },
+        "ContainerConfig": { "Entrypoint": image.entrypoint, "Cmd": image.cmd, "Env": image.env, "WorkingDir": image.workdir, "User": image.user },
+        "Config": { "Entrypoint": image.entrypoint, "Cmd": image.cmd, "Env": image.env, "WorkingDir": image.workdir, "User": image.user },
         "Architecture": image.architecture,
         "Os": image.os,
         "Size": image.size,
@@ -713,7 +895,7 @@ fn docker_container_inspect(container: &crate::store::ContainerRecord) -> Value 
         "Args": container.command.iter().skip(1).cloned().collect::<Vec<_>>(),
         "State": { "Status": container.status, "Running": container.status == "running", "Paused": false, "ExitCode": container.exit_code.unwrap_or(0), "Pid": container.pid.unwrap_or(0) },
         "Image": container.image_digest,
-        "Config": { "Image": container.image, "Cmd": container.command, "Env": container.env, "WorkingDir": container.workdir },
+        "Config": { "Image": container.image, "Cmd": container.command, "Env": container.env, "WorkingDir": container.workdir, "User": container.user },
         "HostConfig": { "Binds": container.volumes.iter().map(|volume| format!("{}:{}{}", volume.host, volume.container, if volume.read_only { ":ro" } else { "" })).collect::<Vec<_>>() },
         "Mounts": container.volumes.iter().map(|volume| json!({ "Type": "bind", "Source": volume.host, "Destination": volume.container, "RW": !volume.read_only })).collect::<Vec<_>>(),
         "NetworkSettings": { "Ports": container.ports.iter().map(|port| (format!("{}/tcp", port.container), json!([{ "HostIp": "127.0.0.1", "HostPort": port.host.to_string() }]))).collect::<serde_json::Map<_,_>>() }

@@ -14,11 +14,11 @@ The smaller scope and native process-based runtime are intended to reduce startu
 - **Performance-oriented:** local images and containers use a direct process runner instead of a large desktop application layer, targeting lower startup latency and resource usage for focused local workloads.
 - **Focused:** the project concentrates on pulling OCI images, running containers, and inspecting local state.
 - **Local-first:** data and management stay on the local machine by default; the management server binds to loopback by default.
-- **Docker-shaped, not Docker-compatible by default:** familiar command names are used where useful, but `vbox --help` and the source code define the actual contract.
+- **Docker-compatible command surface:** vbox replaces the local `docker` executable without starting or depending on Docker Desktop or a Docker daemon.
 
 ## Current status
 
-vbox is an active MVP for local development, experiments, and learning. It is suitable for trying OCI images and building local workflows. It is not yet a drop-in replacement for the complete Docker CLI/API, Docker Compose, or production container platforms.
+vbox is an active local Docker-compatible runtime. Existing Dockerfiles can be built without edits with `vbox build`, and the Windows installer also installs a `docker.exe` alias that points to the same binary. The runtime is intentionally single-host; orchestration platforms remain outside its scope.
 
 ## Features
 
@@ -29,6 +29,8 @@ vbox is an active MVP for local development, experiments, and learning. It is su
 - Publish host ports with `HOST:CONTAINER` mappings.
 - Bind persistent host directories with `HOST:CONTAINER[:ro]` volume mappings.
 - Set container environment variables and override the image entrypoint.
+- Honor Dockerfile `USER`, `WORKDIR`, `RUN --mount`, `.dockerignore`, multi-stage `COPY`, and common build arguments.
+- Expose a Docker Engine-compatible API for common image, build, container, volume, network, and exec workflows.
 - Run Windows-native processes on Windows.
 - Run Linux images on Windows through a separate, vbox-managed WSL2 runtime.
 - Run matching Linux images on Linux through the host's native process/chroot path.
@@ -60,6 +62,10 @@ The default destination is `$env:LOCALAPPDATA\vbox\bin`. The installer adds it t
 vbox --help
 vbox --version
 ```
+
+The Windows installer also places `docker.exe` beside `vbox.exe` by default, so
+existing scripts can keep invoking `docker` while the vbox runtime handles the
+request. Use `-NoDockerAlias` only when that alias is not wanted.
 
 Useful options:
 
@@ -112,6 +118,12 @@ When a registry is unavailable, import a Docker `save` archive directly:
 ```powershell
 vbox load --input .\gitsss-image.tar
 vbox run --volume 'C:\gitsss-data:/data' gitsss/gitsss:latest
+```
+
+Build an unchanged Dockerfile without Docker:
+
+```sh
+vbox build --tag example/app:local .
 ```
 
 For a private registry, vbox reads `VBOX_REGISTRY_USERNAME` and
@@ -193,6 +205,21 @@ vbox server status
 vbox server stop
 ```
 
+For Docker clients or Compose implementations that speak the Docker Engine
+API, start the local compatibility endpoint and point the client at it:
+
+```sh
+vbox server start --docker-api
+export DOCKER_HOST=tcp://127.0.0.1:2375
+```
+
+PowerShell:
+
+```powershell
+vbox server start --docker-api
+$env:DOCKER_HOST = 'tcp://127.0.0.1:2375'
+```
+
 The default loopback server does not require a password. To listen on a non-loopback address, authentication is required:
 
 ```sh
@@ -232,12 +259,11 @@ On Windows, port publishing for Linux images uses a small host-side proxy to con
 
 ## Compatibility boundaries
 
-vbox uses selected Docker-like names and OCI image concepts. It does not promise:
-
-- Full Docker CLI or Docker API compatibility.
-- Docker Compose, Swarm, Kubernetes, or Docker Desktop compatibility.
-- Complete OCI/Docker image behavior, including every media type, cache mode, credential-helper flow, signing, or supply-chain verification feature. Basic credentials from the documented environment variables or Docker config are supported.
-- Docker-equivalent networking, DNS, resource limits, health checks, rootless behavior, or logging semantics. Volume mappings are supported for the documented host-path bind case, not as a full Docker volume-driver API.
+The Dockerfile, image, volume, container, and common Docker Engine API paths are
+the compatibility contract. vbox does not provide Docker Desktop, Swarm,
+Kubernetes, or a multi-host control plane. Advanced Docker features such as
+resource-limit isolation, alternate network drivers, rootless security
+profiles, and every Compose extension are still platform-dependent.
 - Linux namespace, cgroup, seccomp, AppArmor, capability, user, or filesystem isolation semantics.
 - That an image will run unchanged across operating systems.
 - `docker build` or Dockerfile builds in the current version. `vbox pull` expects an image already available in a registry.

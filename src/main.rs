@@ -142,6 +142,9 @@ struct ContainerArgs {
     /// Run in background.
     #[arg(short = 'd', long)]
     detach: bool,
+    /// Remove the container after it exits.
+    #[arg(long = "rm")]
+    auto_remove: bool,
     /// Assign a name.
     #[arg(long)]
     name: Option<String>,
@@ -582,6 +585,7 @@ fn create_container(store: &Store, args: ContainerArgs, start: bool) -> Result<C
         volumes,
     );
     record.detach = args.detach;
+    record.auto_remove = args.auto_remove;
     store.save_container(&record)?;
     if start {
         start_record(store, record)
@@ -620,6 +624,18 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
         record.status = "running".into();
         record.exit_code = None;
         store.save_container(&record)?;
+        if record.auto_remove {
+            let mut child = spawned.child;
+            let store = store.clone();
+            let name = record.name.clone();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                if let Ok(Some(record)) = store.find_container(&name) {
+                    Runtime::remove_record_storage(&record);
+                    let _ = store.remove_container(&record);
+                }
+            });
+        }
         println!("{}", record.id);
         Ok(record)
     } else {
@@ -629,7 +645,12 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
         record.status = "exited".into();
         record.pid = None;
         record.exit_code = status.code();
-        store.save_container(&record)?;
+        if record.auto_remove {
+            Runtime::remove_record_storage(&record);
+            store.remove_container(&record)?;
+        } else {
+            store.save_container(&record)?;
+        }
         if !status.success() {
             bail!("container exited with status {}", status);
         }
