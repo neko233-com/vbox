@@ -136,6 +136,9 @@ enum Command {
         /// Compose file path.
         #[arg(short = 'f', long = "file", default_value = "compose.yaml")]
         file: PathBuf,
+        /// Project directory used to resolve the default Compose file and `.env`.
+        #[arg(long = "project-directory")]
+        project_directory: Option<PathBuf>,
         /// Project name used for generated container names.
         #[arg(short = 'p', long = "project-name")]
         project_name: Option<String>,
@@ -317,10 +320,14 @@ fn run() -> Result<()> {
         Command::Rm { name, force } => remove_container(&store, &name, force),
         Command::Compose {
             file,
+            project_directory,
             project_name,
             action,
             args,
-        } => compose_project(&store, &file, project_name.as_deref(), &action, &args),
+        } => {
+            let file = resolve_compose_file(&file, project_directory.as_deref());
+            compose_project(&store, &file, project_name.as_deref(), &action, &args)
+        }
         Command::Proxy { listen, connect } => runtime::run_proxy(&listen, &connect),
     }
 }
@@ -870,6 +877,17 @@ fn compose_project(
         other => bail!(
             "unsupported Compose action `{other}`; supported actions: build, config, down, logs, pull, ps, restart, start, stop, up"
         ),
+    }
+}
+
+fn resolve_compose_file(file: &PathBuf, project_directory: Option<&std::path::Path>) -> PathBuf {
+    let Some(project_directory) = project_directory else {
+        return file.clone();
+    };
+    if file.is_absolute() {
+        file.clone()
+    } else {
+        project_directory.join(file)
     }
 }
 
