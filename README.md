@@ -131,6 +131,8 @@ Build an unchanged Dockerfile without Docker:
 
 ```sh
 vbox build --tag example/app:local .
+# Select a Docker/OCI manifest platform when the host differs from the image.
+vbox build --platform linux/amd64 --tag example/app:local .
 ```
 
 Run an unchanged Compose project without Docker:
@@ -292,6 +294,10 @@ still platform-dependent.
 - Advanced Docker build features outside the supported Dockerfile parser/runtime
   remain platform-dependent. `vbox pull` still expects an image already
   available in a registry when a build is not requested.
+
+`vbox build --platform OS/ARCH[/VARIANT]` selects the matching OCI manifest and
+validates the pulled image config. The requested platform must be executable by
+the current runtime; on Windows, Linux images use the managed WSL2 runtime.
 
 Use `vbox <subcommand> --help` before relying on a command in automation.
 

@@ -1,5 +1,5 @@
 use crate::dockerfile::{Dockerfile, Instruction, RunMount};
-use crate::registry::{ImageReference, RegistryClient};
+use crate::registry::{ImageReference, Platform, RegistryClient};
 use crate::runtime;
 use crate::store::{ImageRecord, LayerRecord, Store};
 use anyhow::{bail, Context, Result};
@@ -28,6 +28,18 @@ pub fn build(
     tag: &str,
     build_args: &[String],
 ) -> Result<ImageRecord> {
+    build_with_platform(store, context, dockerfile_path, tag, build_args, None)
+}
+
+pub fn build_with_platform(
+    store: &Store,
+    context: &Path,
+    dockerfile_path: &Path,
+    tag: &str,
+    build_args: &[String],
+    platform: Option<&str>,
+) -> Result<ImageRecord> {
+    let platform = platform.map(Platform::parse).transpose()?;
     let dockerfile = Dockerfile::parse(dockerfile_path)?;
     let context = context
         .canonicalize()
@@ -57,6 +69,7 @@ pub fn build(
         &build_id,
         &build_root,
         &mut args,
+        platform.as_ref(),
     );
     if result.is_err() {
         let _ = fs::remove_dir_all(&build_root);
@@ -74,6 +87,7 @@ fn build_stages(
     build_id: &str,
     build_root: &Path,
     args: &mut HashMap<String, String>,
+    platform: Option<&Platform>,
 ) -> Result<ImageRecord> {
     let mut stages = HashMap::<String, StageState>::new();
     let mut final_state = None;
@@ -83,7 +97,7 @@ fn build_stages(
             previous.clone()
         } else {
             let reference = ImageReference::parse(&base_name)?;
-            let image = ensure_image(store, &reference)?;
+            let image = ensure_image(store, &reference, platform)?;
             let rootfs = format!("/var/lib/vbox/build/{build_id}/stage-{index}/rootfs");
             runtime::build_prepare_image_rootfs(distro, &image, &rootfs)?;
             StageState {
@@ -436,11 +450,20 @@ fn copy_sources(
     Ok(())
 }
 
-fn ensure_image(store: &Store, reference: &ImageReference) -> Result<ImageRecord> {
+fn ensure_image(
+    store: &Store,
+    reference: &ImageReference,
+    platform: Option<&Platform>,
+) -> Result<ImageRecord> {
     if let Some(image) = store.find_image(&reference.display)? {
-        return Ok(image);
+        if platform
+            .map(|platform| platform.matches_image(&image.os, &image.architecture))
+            .unwrap_or(true)
+        {
+            return Ok(image);
+        }
     }
-    RegistryClient::new(reference.registry.clone()).pull(store, reference)
+    RegistryClient::new(reference.registry.clone()).pull_for_platform(store, reference, platform)
 }
 
 fn parse_build_args(values: &[String]) -> HashMap<String, String> {

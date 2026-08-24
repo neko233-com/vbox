@@ -128,6 +128,8 @@ vbox run --volume 'C:\gitsss-data:/data' gitsss/gitsss:latest
 
 ```sh
 vbox build --tag example/app:local .
+# 主机与镜像平台不同时，显式选择 Docker/OCI manifest 平台。
+vbox build --platform linux/amd64 --tag example/app:local .
 ```
 
 不改 Compose 文件，直接运行：
@@ -276,6 +278,8 @@ Windows 上运行 Linux 镜像时，端口发布使用一个小型主机侧 prox
 ## 兼容性边界
 
 Dockerfile、镜像、volume、容器、常用 Compose 操作和常用 Docker Engine API 是 vbox 的兼容契约。vbox 不提供 Docker Desktop、Swarm、Kubernetes 或多机控制面；资源限制隔离、其他 network driver、rootless 安全配置以及编排平台专用的 Compose 扩展仍取决于平台和实现。
+
+`vbox build --platform OS/ARCH[/VARIANT]` 会选择匹配的 OCI manifest 并校验镜像配置。请求的平台必须能被当前运行时执行；Windows 上的 Linux 镜像使用 vbox 管理的 WSL2 运行时。
 
 将命令用于自动化前，请先执行 `vbox <subcommand> --help`。
 

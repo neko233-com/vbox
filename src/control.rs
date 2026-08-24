@@ -410,7 +410,15 @@ fn docker_build(stream: &mut TcpStream, store: &Store, request: &Request) -> Res
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        crate::builder::build(store, &context, &dockerfile, tag, &build_args)
+        let platform = request.query.get("platform").map(String::as_str);
+        crate::builder::build_with_platform(
+            store,
+            &context,
+            &dockerfile,
+            tag,
+            &build_args,
+            platform,
+        )
     })();
     let _ = fs::remove_dir_all(&context);
     match result {

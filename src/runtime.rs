@@ -635,6 +635,7 @@ pub(crate) fn build_run(
     let network_target = format!("{rootfs}/etc/resolv.conf");
     let network_backup = format!("{rootfs}/etc/.vbox-resolv-backup");
     let network_link = format!("{rootfs}/etc/.vbox-resolv-link");
+    let dev_target = format!("{rootfs}/dev");
     script.push_str("cleanup() {\n");
     script.push_str(&format!(
         "  umount -l -- {} 2>/dev/null || true\n  rm -f -- {}\n  if [ -f {} ]; then mv -- {} {}; elif [ -f {} ]; then link=$(cat {}); ln -s \"$link\" {}; fi\n",
@@ -650,6 +651,10 @@ pub(crate) fn build_run(
     script.push_str(&format!(
         "  umount -l -- {} 2>/dev/null || true\n",
         sh_quote(&format!("{rootfs}/proc"))
+    ));
+    script.push_str(&format!(
+        "  umount -R -l -- {} 2>/dev/null || true\n",
+        sh_quote(&dev_target)
     ));
     for mount in bind_mounts {
         let target = format!("{}{}", rootfs.trim_end_matches('/'), mount.target);
@@ -676,6 +681,12 @@ pub(crate) fn build_run(
         "mkdir -p {}\nmount -t proc proc {}\n",
         sh_quote(&format!("{rootfs}/proc")),
         sh_quote(&format!("{rootfs}/proc"))
+    ));
+    script.push_str(&format!(
+        "mkdir -p {}\nmount --rbind /dev {}\nmount --make-rslave {}\n",
+        sh_quote(&dev_target),
+        sh_quote(&dev_target),
+        sh_quote(&dev_target)
     ));
     for mount in bind_mounts {
         let target = format!("{}{}", rootfs.trim_end_matches('/'), mount.target);

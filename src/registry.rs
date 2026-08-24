@@ -70,6 +70,72 @@ impl ImageReference {
     }
 }
 
+/// A Docker/OCI target platform such as `linux/amd64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Platform {
+    pub os: String,
+    pub architecture: String,
+    pub variant: Option<String>,
+}
+
+impl Platform {
+    pub fn parse(value: &str) -> Result<Self> {
+        let parts: Vec<_> = value.split('/').map(str::trim).collect();
+        if !(2..=3).contains(&parts.len()) || parts.iter().any(|part| part.is_empty()) {
+            bail!("invalid platform `{value}`; expected os/architecture[/variant]");
+        }
+        Ok(Self {
+            os: parts[0].to_ascii_lowercase(),
+            architecture: parts[1].to_ascii_lowercase(),
+            variant: parts.get(2).map(|part| part.to_ascii_lowercase()),
+        })
+    }
+
+    pub fn host() -> Self {
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            value => value,
+        };
+        let architecture = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            value => value,
+        };
+        Self {
+            os: os.to_owned(),
+            architecture: architecture.to_owned(),
+            variant: None,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.variant {
+            Some(variant) => format!("{}/{}/{}", self.os, self.architecture, variant),
+            None => format!("{}/{}", self.os, self.architecture),
+        }
+    }
+
+    fn matches_manifest(&self, entry: &Value) -> bool {
+        let Some(platform) = entry.get("platform") else {
+            return false;
+        };
+        if platform.get("os").and_then(Value::as_str) != Some(self.os.as_str())
+            || platform.get("architecture").and_then(Value::as_str)
+                != Some(self.architecture.as_str())
+        {
+            return false;
+        }
+        match self.variant.as_deref() {
+            Some(variant) => platform.get("variant").and_then(Value::as_str) == Some(variant),
+            None => true,
+        }
+    }
+
+    pub(crate) fn matches_image(&self, os: &str, architecture: &str) -> bool {
+        self.os == os && self.architecture == architecture
+    }
+}
+
 pub struct RegistryClient {
     registry: String,
     client: Client,
@@ -92,6 +158,15 @@ impl RegistryClient {
     }
 
     pub fn pull(&self, store: &Store, reference: &ImageReference) -> Result<ImageRecord> {
+        self.pull_for_platform(store, reference, None)
+    }
+
+    pub fn pull_for_platform(
+        &self,
+        store: &Store,
+        reference: &ImageReference,
+        platform: Option<&Platform>,
+    ) -> Result<ImageRecord> {
         let manifest_url = format!(
             "{}/v2/{}/manifests/{}",
             self.base_url(),
@@ -103,7 +178,8 @@ impl RegistryClient {
             .bytes()
             .context("reading image manifest")?;
         let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
-        let (manifest, manifest_digest) = self.resolve_manifest(&manifest, &manifest_url)?;
+        let (manifest, manifest_digest) =
+            self.resolve_manifest(&manifest, &manifest_url, platform)?;
         let config_digest = manifest
             .get("config")
             .and_then(|v| v.get("digest"))
@@ -118,6 +194,16 @@ impl RegistryClient {
         let config_bytes = self.request(&config_url, None)?.bytes()?;
         let config: ImageConfig =
             serde_json::from_slice(&config_bytes).context("parsing image config")?;
+        if let Some(platform) = platform {
+            if !platform.matches_image(&config.os, &config.architecture) {
+                bail!(
+                    "image platform mismatch: requested {}, got {}/{}",
+                    platform.label(),
+                    config.os,
+                    config.architecture
+                );
+            }
+        }
 
         let image_dir = store
             .root()
@@ -179,36 +265,32 @@ impl RegistryClient {
         Ok(record)
     }
 
-    fn resolve_manifest(&self, manifest: &Value, manifest_url: &str) -> Result<(Value, String)> {
+    fn resolve_manifest(
+        &self,
+        manifest: &Value,
+        manifest_url: &str,
+        platform: Option<&Platform>,
+    ) -> Result<(Value, String)> {
         let Some(entries) = manifest.get("manifests").and_then(Value::as_array) else {
             let digest = digest_json(manifest);
             return Ok((manifest.clone(), digest));
         };
-        let host_os = match std::env::consts::OS {
-            "macos" => "darwin",
-            value => value,
-        };
-        let host_arch = match std::env::consts::ARCH {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            value => value,
-        };
-        let selected = entries
+        let requested = platform.cloned().unwrap_or_else(Platform::host);
+        let matching = entries
             .iter()
-            .find(|entry| {
-                entry
-                    .get("platform")
-                    .and_then(|v| v.get("os"))
-                    .and_then(Value::as_str)
-                    == Some(host_os)
-                    && entry
-                        .get("platform")
-                        .and_then(|v| v.get("architecture"))
-                        .and_then(Value::as_str)
-                        == Some(host_arch)
-            })
-            .or_else(|| entries.first())
-            .context("manifest list has no entries")?;
+            .find(|entry| requested.matches_manifest(entry));
+        let selected = if platform.is_some() {
+            matching.with_context(|| {
+                format!(
+                    "manifest list has no image for platform {}",
+                    requested.label()
+                )
+            })?
+        } else {
+            matching
+                .or_else(|| entries.first())
+                .context("manifest list has no entries")?
+        };
         let digest = selected
             .get("digest")
             .and_then(Value::as_str)
@@ -480,7 +562,7 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{registry_matches, ImageReference};
+    use super::{registry_matches, ImageReference, Platform};
 
     #[test]
     fn parses_docker_hub_short_name() {
@@ -503,5 +585,15 @@ mod tests {
         assert!(registry_matches("https://index.docker.io/v1/", "docker.io"));
         assert!(registry_matches("registry-1.docker.io", "docker.io"));
         assert!(!registry_matches("ghcr.io", "docker.io"));
+    }
+
+    #[test]
+    fn parses_docker_platforms() {
+        let value = Platform::parse("linux/amd64").unwrap();
+        assert_eq!(value.label(), "linux/amd64");
+        let value = Platform::parse("linux/arm64/v8").unwrap();
+        assert_eq!(value.label(), "linux/arm64/v8");
+        assert!(Platform::parse("linux").is_err());
+        assert!(Platform::parse("linux/amd64/v8/extra").is_err());
     }
 }

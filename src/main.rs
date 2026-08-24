@@ -94,6 +94,9 @@ enum Command {
         /// Image tag to create.
         #[arg(short = 't', long = "tag")]
         tag: String,
+        /// Target Docker/OCI platform, for example linux/amd64.
+        #[arg(long, value_name = "OS/ARCH[/VARIANT]")]
+        platform: Option<String>,
         /// Set a Dockerfile build argument.
         #[arg(long = "build-arg", value_name = "KEY=VALUE")]
         build_arg: Vec<String>,
@@ -321,8 +324,16 @@ fn run() -> Result<()> {
             context,
             file,
             tag,
+            platform,
             build_arg,
-        } => build_image(&store, &context, &file, &tag, &build_arg),
+        } => build_image_with_platform(
+            &store,
+            &context,
+            &file,
+            &tag,
+            &build_arg,
+            platform.as_deref(),
+        ),
         Command::Images => list_images(&store),
         Command::Rmi { image } => remove_image(&store, &image),
         Command::Create(args) => create_container(&store, args, false).map(|record| {
@@ -1011,12 +1022,28 @@ pub(crate) fn build_image(
     tag: &str,
     build_args: &[String],
 ) -> Result<()> {
+    build_image_with_platform(store, context, dockerfile, tag, build_args, None)
+}
+
+pub(crate) fn build_image_with_platform(
+    store: &Store,
+    context: &PathBuf,
+    dockerfile: &PathBuf,
+    tag: &str,
+    build_args: &[String],
+    platform: Option<&str>,
+) -> Result<()> {
     let file = if dockerfile.is_absolute() {
         dockerfile.clone()
     } else {
         context.join(dockerfile)
     };
-    let record = builder::build(store, context, &file, tag, build_args)?;
+    let record = match platform {
+        Some(platform) => {
+            builder::build_with_platform(store, context, &file, tag, build_args, Some(platform))?
+        }
+        None => builder::build(store, context, &file, tag, build_args)?,
+    };
     println!("Built {} ({})", record.reference, record.digest);
     println!("Layers: {}", record.layers.len());
     Ok(())
