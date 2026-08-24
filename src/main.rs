@@ -165,6 +165,9 @@ enum Command {
         #[arg(long)]
         connect: String,
     },
+    /// Internal detached WSL runner used to isolate caller stdio handles.
+    #[command(name = "__runner", hide = true)]
+    Runner,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -254,6 +257,9 @@ enum ServerCommand {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(&cli.command, Command::Runner) {
+        return runtime::run_detached_runner();
+    }
     let store = Store::open()?;
 
     match cli.command {
@@ -346,6 +352,7 @@ fn run() -> Result<()> {
             compose_project(&store, &file, project_name.as_deref(), &action, &args)
         }
         Command::Proxy { listen, connect } => runtime::run_proxy(&listen, &connect),
+        Command::Runner => unreachable!("detached runner handled before opening the store"),
     }
 }
 
@@ -755,6 +762,10 @@ fn monitor_detached_container(
         if current.status != "running" {
             return;
         }
+        // The WSL launcher can exit before a child started inside the rootfs
+        // has finished. Clean the native process tree before recording exit or
+        // restarting so ports and service processes cannot leak across runs.
+        let _ = Runtime::stop_record(&record);
         record = current;
         record.status = "exited".into();
         record.pid = None;

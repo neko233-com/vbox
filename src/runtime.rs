@@ -5,6 +5,8 @@ use anyhow::{bail, Context, Result};
 #[cfg(windows)]
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
+#[cfg(windows)]
+use std::io::Read;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -57,6 +59,42 @@ pub struct SpawnedProcess {
 struct BuiltCommand {
     command: Command,
     stdin_script: Option<String>,
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DetachedRunnerPayload {
+    program: String,
+    args: Vec<String>,
+    stdin_script: String,
+}
+
+#[cfg(windows)]
+pub fn run_detached_runner() -> Result<()> {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let payload: DetachedRunnerPayload =
+        serde_json::from_str(&input).context("invalid detached WSL runner payload")?;
+    let mut command = Command::new(&payload.program);
+    command
+        .args(&payload.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().context("starting detached WSL runner")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.stdin_script.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("detached WSL runner exited with status {status}");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn run_detached_runner() -> Result<()> {
+    bail!("detached WSL runner is only available on Windows")
 }
 
 impl<'a> Runtime<'a> {
@@ -148,6 +186,47 @@ impl<'a> Runtime<'a> {
             mut command,
             stdin_script,
         } = self.build_command()?;
+
+        #[cfg(windows)]
+        if self.record.image_os == "linux" {
+            let proxy_pids = self.start_port_proxies()?;
+            let _ = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.record.log_path)
+                .with_context(|| format!("opening log {}", self.record.log_path.display()))?;
+            let program = command.get_program().to_string_lossy().into_owned();
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let payload = DetachedRunnerPayload {
+                program,
+                args,
+                stdin_script: stdin_script.unwrap_or_default(),
+            };
+            let payload = serde_json::to_vec(&payload)?;
+            let executable = std::env::current_exe().context("locating vbox detached runner")?;
+            use std::os::windows::process::CommandExt;
+            let mut runner = Command::new(executable)
+                .arg("__runner")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x00000008) // DETACHED_PROCESS
+                .spawn()
+                .context("starting vbox detached runner")?;
+            if let Some(mut stdin) = runner.stdin.take() {
+                if let Err(error) = stdin.write_all(&payload) {
+                    let _ = Self::stop_pids(&proxy_pids);
+                    return Err(error).context("sending detached WSL runner payload");
+                }
+            }
+            return Ok(SpawnedProcess {
+                child: runner,
+                proxy_pids,
+            });
+        }
         let proxy_pids = self.start_port_proxies()?;
         let log = OpenOptions::new()
             .create(true)
@@ -155,12 +234,24 @@ impl<'a> Runtime<'a> {
             .open(&self.record.log_path)
             .with_context(|| format!("opening log {}", self.record.log_path.display()))?;
         let error_log = log.try_clone()?;
+        command.stdin(if stdin_script.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        #[cfg(windows)]
+        if self.record.image_os == "linux" {
+            // The WSL broker remains alive for the container lifetime. Its
+            // stdout/stderr are redirected by the launcher script below so a
+            // caller capturing `vbox run --detach` is not held open.
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            command
+                .stdout(Stdio::from(log))
+                .stderr(Stdio::from(error_log));
+        }
+        #[cfg(not(windows))]
         command
-            .stdin(if stdin_script.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error_log));
         match command.spawn() {
@@ -684,6 +775,7 @@ fn proxy_connection(mut incoming: TcpStream, connect: &str) -> Result<()> {
 impl<'a> Runtime<'a> {
     fn build_wsl_command(&self) -> Result<BuiltCommand> {
         let distro = wsl_distro()?;
+        let mount_root = wsl_mount_root(&distro)?;
         let rootfs = if self.is_exec {
             // `exec` targets an already-running container. Preparing or
             // replacing its rootfs would race its live mount namespace.
@@ -720,13 +812,13 @@ impl<'a> Runtime<'a> {
         }
         let container_dir = format!("/var/lib/vbox/containers/{}", self.record.id);
         let pid_file = format!("{container_dir}/pid");
+        let log_path = windows_to_wsl_path(&self.record.log_path, &mount_root)?;
         let mut volume_setup = String::new();
         let mut volume_cleanup = String::new();
         // An exec shares the live container rootfs and its mount namespace in
         // the managed WSL distro. Re-mounting device or volume paths here can
         // race the running container and leaves busy mounts behind.
         if !self.is_exec && !self.record.volumes.is_empty() {
-            let mount_root = wsl_mount_root(&distro)?;
             for volume in &self.record.volumes {
                 let (host, host_setup) =
                     if let Some(name) = volume.host.strip_prefix("vbox-volume://") {
@@ -818,11 +910,17 @@ impl<'a> Runtime<'a> {
                 run_container = run_container,
             )
         } else {
+            let log_redirect = if self.capture_output {
+                format!(" > {} 2>&1", sh_quote(&log_path))
+            } else {
+                String::new()
+            };
             format!(
-                "set -eu\n{runtime_setup}{runtime_cleanup}{volume_setup}{user_setup}{run_container}mkdir -p {dir}\nrm -f {pid}\n(run_container {inner}) &\npid=$!\nprintf '%s\\n' \"$pid\" > {pid}\nwait \"$pid\"\n",
+                "set -eu\n{runtime_setup}{runtime_cleanup}{volume_setup}{user_setup}{run_container}mkdir -p {dir}\nrm -f {pid}\n(run_container {inner}){log_redirect} &\npid=$!\nprintf '%s\\n' \"$pid\" > {pid}\nwait \"$pid\"\n",
                 dir = sh_quote(&container_dir),
                 pid = sh_quote(&pid_file),
                 inner = sh_quote(&invocation),
+                log_redirect = log_redirect,
                 volume_setup = volume_setup,
                 runtime_setup = runtime_setup,
                 runtime_cleanup = runtime_cleanup,

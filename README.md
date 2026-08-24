@@ -289,7 +289,9 @@ rootless security profiles, and orchestration-specific Compose extensions are
 still platform-dependent.
 - Linux namespace, cgroup, seccomp, AppArmor, capability, user, or filesystem isolation semantics.
 - That an image will run unchanged across operating systems.
-- `docker build` or Dockerfile builds in the current version. `vbox pull` expects an image already available in a registry.
+- Advanced Docker build features outside the supported Dockerfile parser/runtime
+  remain platform-dependent. `vbox pull` still expects an image already
+  available in a registry when a build is not requested.
 
 Use `vbox <subcommand> --help` before relying on a command in automation.
 
