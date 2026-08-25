@@ -32,6 +32,10 @@ container rootfs, so services such as `svnserve -d` cannot leak a host port
 after an auto-removed container exits.
 Transient WSL service-socket disconnects during large Dockerfile builds are
 retried with exponential backoff before the build is reported as failed.
+Detached containers with `--restart` are supervised by an independent vbox
+process, so the restart policy survives the short-lived `vbox run` command.
+Manual `vbox stop` records an intentional stop and will not be undone by an
+`unless-stopped` policy.
 
 ## Features
 

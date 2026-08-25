@@ -15,7 +15,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use store::{ContainerRecord, ImageRecord, PortMapping, Store, VolumeMapping};
 
 #[derive(Parser, Debug)]
@@ -171,6 +171,12 @@ enum Command {
     /// Internal detached WSL runner used to isolate caller stdio handles.
     #[command(name = "__runner", hide = true)]
     Runner,
+    /// Internal detached supervisor for restart-policy containers.
+    #[command(name = "__supervisor", hide = true)]
+    Supervisor {
+        #[arg(long)]
+        id: String,
+    },
 }
 
 #[derive(Args, Debug, Clone)]
@@ -364,6 +370,7 @@ fn run() -> Result<()> {
         }
         Command::Proxy { listen, connect } => runtime::run_proxy(&listen, &connect),
         Command::Runner => unreachable!("detached runner handled before opening the store"),
+        Command::Supervisor { id } => supervise_container(&store, &id),
     }
 }
 
@@ -699,20 +706,21 @@ fn start_record(store: &Store, mut record: ContainerRecord) -> Result<ContainerR
     }
 
     if record.detach {
+        if record.auto_remove || restart_policy_enabled(&record) {
+            record.status = "created".into();
+            record.pid = None;
+            record.proxy_pids.clear();
+            store.save_container(&record)?;
+            spawn_supervisor(store, &record.id)?;
+            return wait_for_supervised_start(store, &record.id);
+        }
+
         let spawned = Runtime::new(&record)?.spawn_detached()?;
         record.pid = Some(spawned.child.id());
         record.proxy_pids = spawned.proxy_pids;
         record.status = "running".into();
         record.exit_code = None;
         store.save_container(&record)?;
-        if record.auto_remove || restart_policy_enabled(&record) {
-            let child = spawned.child;
-            let store = store.clone();
-            let monitor_record = record.clone();
-            std::thread::spawn(move || {
-                monitor_detached_container(store, monitor_record, child);
-            });
-        }
         println!("{}", record.id);
         Ok(record)
     } else {
@@ -759,55 +767,120 @@ fn restart_after_exit(policy: &str, success: bool, attempts: u32) -> bool {
     false
 }
 
-fn monitor_detached_container(
-    store: Store,
-    mut record: ContainerRecord,
-    mut child: std::process::Child,
-) {
+fn spawn_supervisor(store: &Store, id: &str) -> Result<()> {
+    let executable = std::env::current_exe().context("locating vbox supervisor")?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(store.root().join("supervisor.log"))?;
+    let log_copy = log.try_clone()?;
+    let mut command = ProcessCommand::new(executable);
+    command
+        .arg("__supervisor")
+        .arg("--id")
+        .arg(id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_copy))
+        .stderr(Stdio::from(log));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x00000008); // DETACHED_PROCESS
+    }
+    command
+        .spawn()
+        .with_context(|| format!("starting supervisor for container {id}"))?;
+    Ok(())
+}
+
+fn wait_for_supervised_start(store: &Store, id: &str) -> Result<ContainerRecord> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let record = store
+            .find_container(id)?
+            .with_context(|| format!("container removed while starting: {id}"))?;
+        if record.status == "running" {
+            println!("{}", record.id);
+            return Ok(record);
+        }
+        if record.status == "exited" {
+            bail!("supervisor failed to start container {id}");
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for supervisor to start container {id}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn supervise_container(store: &Store, id: &str) -> Result<()> {
     let mut attempts = 0;
     loop {
-        let Ok(status) = child.wait() else { return };
-        let Ok(Some(current)) = store.find_container(&record.name) else {
-            return;
+        let Some(record) = store.find_container(id)? else {
+            return Ok(());
         };
-        if current.status != "running" {
-            return;
+        if record.status == "stopped" {
+            return Ok(());
         }
+
+        eprintln!("supervisor {id}: starting attempt {attempts}");
+        let mut spawned = Runtime::new(&record)?.spawn_detached()?;
+        let child_pid = spawned.child.id();
+        let Some(current) = store.find_container(id)? else {
+            let mut running = record.clone();
+            running.status = "running".into();
+            running.pid = Some(child_pid);
+            running.proxy_pids = spawned.proxy_pids.clone();
+            let _ = Runtime::stop_record(&running);
+            return Ok(());
+        };
+        if current.status == "stopped" || current.id != record.id {
+            let mut running = current;
+            running.status = "running".into();
+            running.pid = Some(child_pid);
+            running.proxy_pids = spawned.proxy_pids.clone();
+            let _ = Runtime::stop_record(&running);
+            return Ok(());
+        }
+        let mut running = record.clone();
+        running.status = "running".into();
+        running.pid = Some(child_pid);
+        running.proxy_pids = spawned.proxy_pids.clone();
+        running.exit_code = None;
+        store.save_container(&running)?;
+        eprintln!("supervisor {id}: running pid {child_pid}");
+
+        let status = spawned.child.wait()?;
+        eprintln!("supervisor {id}: pid {child_pid} exited with {status}");
+        let Some(current) = store.find_container(id)? else {
+            return Ok(());
+        };
+        if current.status != "running" || current.pid != Some(child_pid) {
+            return Ok(());
+        }
+
         // The WSL launcher can exit before a child started inside the rootfs
         // has finished. Clean the native process tree before recording exit or
         // restarting so ports and service processes cannot leak across runs.
-        let _ = Runtime::stop_record(&record);
-        record = current;
+        let _ = Runtime::stop_record(&current);
+        let mut record = current;
         record.status = "exited".into();
         record.pid = None;
         record.proxy_pids.clear();
         record.exit_code = status.code();
         if record.auto_remove {
             Runtime::remove_record_storage(&record);
-            let _ = store.remove_container(&record);
-            return;
+            store.remove_container(&record)?;
+            return Ok(());
         }
         let policy = record.restart_policy.clone().unwrap_or_default();
         if !restart_after_exit(&policy, status.success(), attempts) {
-            let _ = store.save_container(&record);
-            return;
+            store.save_container(&record)?;
+            return Ok(());
         }
         attempts += 1;
-        let _ = store.save_container(&record);
+        store.save_container(&record)?;
         std::thread::sleep(Duration::from_millis(250));
-        record.status = "created".into();
-        let Ok(spawned) = Runtime::new(&record).and_then(|runtime| runtime.spawn_detached()) else {
-            let _ = store.save_container(&record);
-            return;
-        };
-        record.pid = Some(spawned.child.id());
-        record.proxy_pids = spawned.proxy_pids;
-        record.status = "running".into();
-        record.exit_code = None;
-        if store.save_container(&record).is_err() {
-            return;
-        }
-        child = spawned.child;
     }
 }
 
@@ -829,6 +902,7 @@ fn list_containers_with_options(
         if record.status == "running"
             && record.pid.is_some()
             && !Runtime::pid_running(record.pid.unwrap())
+            && !restart_policy_enabled(&record)
         {
             Runtime::stop_record(&record)?;
             record.status = "exited".into();
@@ -951,7 +1025,7 @@ pub(crate) fn stop_container(store: &Store, name: &str) -> Result<()> {
     stopping.status = "stopped".into();
     store.save_container(&stopping)?;
     Runtime::stop_record(&record)?;
-    record.status = "exited".into();
+    record.status = "stopped".into();
     record.pid = None;
     record.proxy_pids.clear();
     store.save_container(&record)?;
@@ -1513,7 +1587,7 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_compose_port, parse_volume_mapping};
+    use super::{normalize_compose_port, parse_volume_mapping, restart_after_exit};
 
     #[test]
     fn parses_windows_volume_path() {
@@ -1549,5 +1623,14 @@ mod tests {
         assert_eq!(normalize_compose_port("127.0.0.1:8080:80"), "8080:80");
         assert_eq!(normalize_compose_port("8080:80"), "8080:80");
         assert_eq!(normalize_compose_port("80"), "80:80");
+    }
+
+    #[test]
+    fn restart_policies_match_docker_semantics() {
+        assert!(restart_after_exit("always", true, 0));
+        assert!(restart_after_exit("unless-stopped", true, 0));
+        assert!(restart_after_exit("on-failure", false, 0));
+        assert!(!restart_after_exit("on-failure", true, 0));
+        assert!(!restart_after_exit("no", false, 0));
     }
 }

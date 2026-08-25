@@ -28,6 +28,9 @@ vbox 是一个面向单机本地开发的 Docker 兼容运行时。现有 Docker
 `vbox exec` 会直接共享运行中容器的 rootfs，不会重复挂载设备或 volume 路径。
 Windows WSL2 runtime 还会按容器 rootfs 清理脱离主进程的 daemon 子进程，
 因此 `svnserve -d` 这类服务不会在 auto-remove 容器退出后继续占用主机端口。
+带有 `--restart` 的后台容器由独立的 vbox 监督进程托管，因此短生命周期的
+`vbox run` 命令退出后，重启策略仍然有效。手动执行 `vbox stop` 会记录为主动
+停止，不会被 `unless-stopped` 策略重新拉起。
 
 ## 功能
 
