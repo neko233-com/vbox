@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use registry::{ImageReference, RegistryClient};
 use runtime::{ContainerSpec, Runtime};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::PathBuf;
@@ -41,6 +41,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Start the management server and containers with restart policies.
+    Startup,
     /// Run the local HTTP management UI and agent API.
     Serve {
         /// Bind address. Loopback is the safe default.
@@ -105,6 +107,11 @@ enum Command {
     Images,
     /// Remove a local image.
     Rmi { image: String },
+    /// Remove stopped containers and build cache without touching named volumes by default.
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
     /// Create a container without starting it.
     Create(ContainerArgs),
     /// Create and start a container.
@@ -264,6 +271,19 @@ enum ServerCommand {
     Status,
 }
 
+#[derive(Subcommand, Debug)]
+enum SystemCommand {
+    /// Prune stopped containers and completed build cache.
+    Prune {
+        /// Apply the cleanup. Without this flag only a plan is printed.
+        #[arg(short, long)]
+        force: bool,
+        /// Also remove images not referenced by any retained container.
+        #[arg(short, long)]
+        all: bool,
+    },
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     if matches!(&cli.command, Command::Runner) {
@@ -279,6 +299,7 @@ fn run() -> Result<()> {
         }
         Command::Info => info(&store),
         Command::Doctor { json } => doctor(&store, json),
+        Command::Startup => startup(&store),
         Command::Serve {
             bind,
             docker_api,
@@ -342,6 +363,9 @@ fn run() -> Result<()> {
         ),
         Command::Images => list_images(&store),
         Command::Rmi { image } => remove_image(&store, &image),
+        Command::System { command } => match command {
+            SystemCommand::Prune { force, all } => system_prune(&store, force, all),
+        },
         Command::Create(args) => create_container(&store, args, false).map(|record| {
             println!("{}", record.id);
         }),
@@ -441,6 +465,7 @@ fn server_start(
     if let Some(jwt_secret) = jwt_secret {
         command.env("VBOX_JWT_SECRET", jwt_secret);
     }
+    runtime::configure_hidden_process(&mut command);
 
     let mut child = command.spawn().context("starting vbox management server")?;
     let pid = child.id();
@@ -452,6 +477,12 @@ fn server_start(
     }
     println!("vbox server started: http://{bind}/ (pid {pid})");
     Ok(())
+}
+
+fn server_is_running(store: &Store) -> Result<bool> {
+    Ok(read_server_pid(store)?
+        .map(Runtime::pid_running)
+        .unwrap_or(false))
 }
 
 fn server_stop(store: &Store) -> Result<()> {
@@ -485,8 +516,10 @@ fn server_status(store: &Store) -> Result<()> {
 fn stop_server_pid(pid: u32) -> Result<()> {
     #[cfg(windows)]
     {
-        let output = ProcessCommand::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        let mut command = ProcessCommand::new("taskkill");
+        command.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        runtime::configure_hidden_process(&mut command);
+        let output = command
             .output()
             .context("stopping vbox management server")?;
         if !output.status.success() && Runtime::pid_running(pid) {
@@ -768,6 +801,12 @@ fn restart_after_exit(policy: &str, success: bool, attempts: u32) -> bool {
 }
 
 fn spawn_supervisor(store: &Store, id: &str) -> Result<()> {
+    if let Some(pid) = store.read_supervisor_pid(id)? {
+        if Runtime::pid_running(pid) {
+            return Ok(());
+        }
+        let _ = store.clear_supervisor_pid(id);
+    }
     let executable = std::env::current_exe().context("locating vbox supervisor")?;
     let log = OpenOptions::new()
         .create(true)
@@ -785,12 +824,24 @@ fn spawn_supervisor(store: &Store, id: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x00000008); // DETACHED_PROCESS
+        command.creation_flags(0x08000008); // CREATE_NO_WINDOW | DETACHED_PROCESS
     }
-    command
+    let child = command
         .spawn()
         .with_context(|| format!("starting supervisor for container {id}"))?;
+    store.write_supervisor_pid(id, child.id())?;
     Ok(())
+}
+
+struct SupervisorLease<'a> {
+    store: &'a Store,
+    id: &'a str,
+}
+
+impl Drop for SupervisorLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.store.clear_supervisor_pid(self.id);
+    }
 }
 
 fn wait_for_supervised_start(store: &Store, id: &str) -> Result<ContainerRecord> {
@@ -814,7 +865,9 @@ fn wait_for_supervised_start(store: &Store, id: &str) -> Result<ContainerRecord>
 }
 
 fn supervise_container(store: &Store, id: &str) -> Result<()> {
+    let _lease = SupervisorLease { store, id };
     let mut attempts = 0;
+    let mut consecutive_failures = 0;
     loop {
         let Some(record) = store.find_container(id)? else {
             return Ok(());
@@ -824,6 +877,7 @@ fn supervise_container(store: &Store, id: &str) -> Result<()> {
         }
 
         eprintln!("supervisor {id}: starting attempt {attempts}");
+        let run_started = Instant::now();
         let mut spawned = Runtime::new(&record)?.spawn_detached()?;
         let child_pid = spawned.child.id();
         let Some(current) = store.find_container(id)? else {
@@ -851,6 +905,7 @@ fn supervise_container(store: &Store, id: &str) -> Result<()> {
         eprintln!("supervisor {id}: running pid {child_pid}");
 
         let status = spawned.child.wait()?;
+        let run_duration = Instant::now().saturating_duration_since(run_started);
         eprintln!("supervisor {id}: pid {child_pid} exited with {status}");
         let Some(current) = store.find_container(id)? else {
             return Ok(());
@@ -878,10 +933,157 @@ fn supervise_container(store: &Store, id: &str) -> Result<()> {
             store.save_container(&record)?;
             return Ok(());
         }
+        if run_duration < Duration::from_secs(10) {
+            consecutive_failures += 1;
+        } else {
+            consecutive_failures = 0;
+        }
+        if consecutive_failures >= 5 {
+            eprintln!(
+                "supervisor {id}: stopping after {consecutive_failures} rapid failures; manual start is required"
+            );
+            store.save_container(&record)?;
+            return Ok(());
+        }
         attempts += 1;
         store.save_container(&record)?;
-        std::thread::sleep(Duration::from_millis(250));
+        let delay = (2_u64.saturating_pow(consecutive_failures.min(5))).min(60);
+        std::thread::sleep(Duration::from_secs(delay));
     }
+}
+
+struct StartupLease<'a> {
+    store: &'a Store,
+}
+
+impl Drop for StartupLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.store.clear_startup_lock();
+    }
+}
+
+fn startup(store: &Store) -> Result<()> {
+    let current_pid = std::process::id();
+    if !store.try_acquire_startup_lock(current_pid)? {
+        if let Some(pid) = store.read_startup_pid()? {
+            if !Runtime::pid_running(pid) {
+                let _ = store.clear_startup_lock();
+                if !store.try_acquire_startup_lock(current_pid)? {
+                    println!("vbox startup already in progress");
+                    return Ok(());
+                }
+            } else {
+                println!("vbox startup already in progress");
+                return Ok(());
+            }
+        } else {
+            println!("vbox startup already in progress");
+            return Ok(());
+        }
+    }
+    let _lease = StartupLease { store };
+    if !server_is_running(store)? {
+        server_start(
+            store,
+            "127.0.0.1:8765",
+            false,
+            "127.0.0.1:2375",
+            false,
+            None,
+            None,
+        )?;
+    }
+    let mut started = 0;
+    for record in store.list_containers()? {
+        if !restart_policy_enabled(&record) || record.status == "stopped" {
+            continue;
+        }
+        if let Some(pid) = store.read_supervisor_pid(&record.id)? {
+            if Runtime::pid_running(pid) {
+                continue;
+            }
+            let _ = store.clear_supervisor_pid(&record.id);
+        }
+        if record.status == "running" && record.pid.is_some() {
+            if Runtime::pid_running(record.pid.unwrap()) {
+                continue;
+            }
+            let mut stale = record.clone();
+            let _ = Runtime::stop_record(&stale);
+            stale.status = "created".into();
+            stale.pid = None;
+            stale.proxy_pids.clear();
+            store.save_container(&stale)?;
+        }
+        start_container(store, &record.name)?;
+        started += 1;
+    }
+    println!(
+        "vbox startup complete ({} restart-policy container(s) started)",
+        started
+    );
+    Ok(())
+}
+
+fn system_prune(store: &Store, force: bool, all: bool) -> Result<()> {
+    let containers = store.list_containers()?;
+    let removable: Vec<_> = containers
+        .iter()
+        .filter(|record| record.status != "running" && !restart_policy_enabled(record))
+        .cloned()
+        .collect();
+    let build_count = fs::read_dir(store.root().join("build"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_dir())
+                .count()
+        })
+        .unwrap_or(0);
+    if !force {
+        println!(
+            "Would remove: {} stopped container(s), {} completed build cache directorie(s){}",
+            removable.len(),
+            build_count,
+            if all { ", and unreferenced images" } else { "" }
+        );
+        println!("Pass --force to apply this cleanup.");
+        return Ok(());
+    }
+
+    for record in &removable {
+        if let Some(pid) = store.read_supervisor_pid(&record.id)? {
+            let _ = Runtime::stop_pid(pid);
+        }
+        let _ = store.clear_supervisor_pid(&record.id);
+        if record.status == "running" || record.pid.is_some() || !record.proxy_pids.is_empty() {
+            let _ = Runtime::stop_record(record);
+        }
+        Runtime::remove_record_storage(record);
+        store.remove_container(record)?;
+    }
+    let builds = store.prune_build_cache()?;
+    let mut images_removed = 0;
+    if all {
+        let protected: HashSet<String> = store
+            .list_containers()?
+            .into_iter()
+            .map(|record| record.image)
+            .collect();
+        for image in store.list_images()? {
+            if !protected.contains(&image.reference) {
+                store.remove_image(&image.reference)?;
+                images_removed += 1;
+            }
+        }
+    }
+    println!(
+        "Pruned {} stopped container(s), {} build cache directorie(s), {} image(s). Named volumes were preserved.",
+        removable.len(),
+        builds,
+        images_removed
+    );
+    Ok(())
 }
 
 pub(crate) fn list_containers(store: &Store, all: bool) -> Result<()> {
@@ -1024,6 +1226,10 @@ pub(crate) fn stop_container(store: &Store, name: &str) -> Result<()> {
     let mut stopping = record.clone();
     stopping.status = "stopped".into();
     store.save_container(&stopping)?;
+    if let Some(pid) = store.read_supervisor_pid(&record.id)? {
+        let _ = Runtime::stop_pid(pid);
+    }
+    let _ = store.clear_supervisor_pid(&record.id);
     Runtime::stop_record(&record)?;
     record.status = "stopped".into();
     record.pid = None;
@@ -1056,6 +1262,10 @@ pub(crate) fn remove_container(store: &Store, name: &str, force: bool) -> Result
         store.save_container(&stopping)?;
         Runtime::stop_record(&record)?;
     }
+    if let Some(pid) = store.read_supervisor_pid(&record.id)? {
+        let _ = Runtime::stop_pid(pid);
+    }
+    let _ = store.clear_supervisor_pid(&record.id);
     Runtime::remove_record_storage(&record);
     store.remove_container(&record)?;
     println!("Removed {}", record.name);

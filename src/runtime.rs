@@ -12,6 +12,15 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 
+#[cfg(windows)]
+pub(crate) fn configure_hidden_process(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+pub(crate) fn configure_hidden_process(_command: &mut Command) {}
+
 #[derive(Debug, Clone)]
 pub struct ContainerSpec;
 
@@ -81,6 +90,7 @@ pub fn run_detached_runner() -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    configure_hidden_process(&mut command);
     let mut child = command.spawn().context("starting detached WSL runner")?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(payload.stdin_script.as_bytes())?;
@@ -138,8 +148,14 @@ impl<'a> Runtime<'a> {
         });
         #[cfg(windows)]
         {
-            let status = Command::new("wsl.exe").arg("--status").output();
-            let distros = Command::new("wsl.exe").args(["--list", "--quiet"]).output();
+            let mut status_command = Command::new("wsl.exe");
+            status_command.arg("--status");
+            configure_hidden_process(&mut status_command);
+            let status = status_command.output();
+            let mut distros_command = Command::new("wsl.exe");
+            distros_command.args(["--list", "--quiet"]);
+            configure_hidden_process(&mut distros_command);
+            let distros = distros_command.output();
             let status_text = status.as_ref().map(wsl_status_text).unwrap_or_default();
             let available = status
                 .as_ref()
@@ -213,7 +229,7 @@ impl<'a> Runtime<'a> {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .creation_flags(0x00000008) // DETACHED_PROCESS
+                .creation_flags(0x08000008) // CREATE_NO_WINDOW | DETACHED_PROCESS
                 .spawn()
                 .context("starting vbox detached runner")?;
             if let Some(mut stdin) = runner.stdin.take() {
@@ -315,10 +331,10 @@ impl<'a> Runtime<'a> {
     pub fn stop_pid(pid: u32) -> Result<()> {
         #[cfg(windows)]
         {
-            let status = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .status()
-                .context("running taskkill")?;
+            let mut command = Command::new("taskkill");
+            command.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            configure_hidden_process(&mut command);
+            let status = command.status().context("running taskkill")?;
             if !status.success() {
                 bail!("taskkill failed for pid {pid}");
             }
@@ -396,9 +412,10 @@ impl<'a> Runtime<'a> {
     pub fn pid_running(pid: u32) -> bool {
         #[cfg(windows)]
         {
-            let output = Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {pid}")])
-                .output();
+            let mut command = Command::new("tasklist");
+            command.args(["/FI", &format!("PID eq {pid}")]);
+            configure_hidden_process(&mut command);
+            let output = command.output();
             return output
                 .map(|value| String::from_utf8_lossy(&value.stdout).contains(&pid.to_string()))
                 .unwrap_or(false);
@@ -484,7 +501,8 @@ impl<'a> Runtime<'a> {
             #[cfg(not(windows))]
             let connect = format!("127.0.0.1:{}", mapping.container);
             let executable = std::env::current_exe().context("locating vbox for port proxy")?;
-            let mut child = Command::new(executable)
+            let mut command = Command::new(executable);
+            command
                 .args([
                     "__proxy",
                     "--listen",
@@ -494,14 +512,14 @@ impl<'a> Runtime<'a> {
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| {
-                    format!(
-                        "starting port proxy for {}:{}",
-                        mapping.host, mapping.container
-                    )
-                })?;
+                .stderr(Stdio::null());
+            configure_hidden_process(&mut command);
+            let mut child = command.spawn().with_context(|| {
+                format!(
+                    "starting port proxy for {}:{}",
+                    mapping.host, mapping.container
+                )
+            })?;
             pids.push(child.id());
             // Keep proxy child detached from Rust ownership; PID persisted in container metadata.
             let _ = child.try_wait();
@@ -795,6 +813,7 @@ impl<'a> Runtime<'a> {
             self.prepare_wsl_rootfs()?.1
         };
         let mut command = Command::new("wsl.exe");
+        configure_hidden_process(&mut command);
         command.args(["-d", &distro, "--user", "root", "--cd", "/", "--", "env"]);
         let mut has_path = false;
         for item in &self.record.env {
@@ -1025,10 +1044,10 @@ fn wsl_distro() -> Result<String> {
             return Ok(value);
         }
     }
-    let status = Command::new("wsl.exe")
-        .arg("--status")
-        .output()
-        .context("checking WSL2 status")?;
+    let mut status_command = Command::new("wsl.exe");
+    status_command.arg("--status");
+    configure_hidden_process(&mut status_command);
+    let status = status_command.output().context("checking WSL2 status")?;
     let status_text = wsl_status_text(&status);
     if !wsl_status_is_ready(status.status.success(), &status_text) {
         bail!(
@@ -1036,8 +1055,10 @@ fn wsl_distro() -> Result<String> {
             status_text.trim()
         );
     }
-    let output = Command::new("wsl.exe")
-        .args(["--list", "--quiet"])
+    let mut list_command = Command::new("wsl.exe");
+    list_command.args(["--list", "--quiet"]);
+    configure_hidden_process(&mut list_command);
+    let output = list_command
         .output()
         .context("checking WSL2 distributions")?;
     if !output.status.success() {
@@ -1126,15 +1147,17 @@ fn install_managed_wsl_distro() -> Result<()> {
     }
     let distro_dir = base.join("distro");
     std::fs::create_dir_all(&distro_dir)?;
-    let status = Command::new("wsl.exe")
-        .args([
-            "--import",
-            DISTRO,
-            &distro_dir.to_string_lossy(),
-            &archive_path.to_string_lossy(),
-            "--version",
-            "2",
-        ])
+    let mut import_command = Command::new("wsl.exe");
+    import_command.args([
+        "--import",
+        DISTRO,
+        &distro_dir.to_string_lossy(),
+        &archive_path.to_string_lossy(),
+        "--version",
+        "2",
+    ]);
+    configure_hidden_process(&mut import_command);
+    let status = import_command
         .status()
         .context("importing managed WSL2 runtime")?;
     if !status.success() {
@@ -1170,9 +1193,12 @@ fn wsl_ip(distro: &str) -> Result<String> {
 
 #[cfg(windows)]
 fn wsl_output(distro: &str, args: &[&str]) -> Result<Output> {
-    let output = Command::new("wsl.exe")
+    let mut command = Command::new("wsl.exe");
+    command
         .args(["-d", distro, "--user", "root", "--"])
-        .args(args)
+        .args(args);
+    configure_hidden_process(&mut command);
+    let output = command
         .output()
         .with_context(|| format!("running command in WSL2 distro {distro}"))?;
     if !output.status.success() {
@@ -1189,11 +1215,14 @@ fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
     // WSL can briefly lose the service socket while a large build is under load.
     const MAX_ATTEMPTS: usize = 6;
     for attempt in 0..MAX_ATTEMPTS {
-        let mut child = Command::new("wsl.exe")
+        let mut command = Command::new("wsl.exe");
+        command
             .args(["-d", distro, "--user", "root", "--", "sh", "-s"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_hidden_process(&mut command);
+        let mut child = command
             .spawn()
             .with_context(|| format!("starting WSL2 script in {distro}"))?;
         child

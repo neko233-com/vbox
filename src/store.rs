@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use tar::Archive;
@@ -103,6 +103,98 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn supervisor_pid_path(&self, id: &str) -> PathBuf {
+        self.root.join("supervisors").join(format!("{id}.pid"))
+    }
+
+    pub fn read_supervisor_pid(&self, id: &str) -> Result<Option<u32>> {
+        let path = self.supervisor_pid_path(id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let value = fs::read_to_string(&path)?.trim().parse::<u32>().ok();
+        Ok(value)
+    }
+
+    pub fn write_supervisor_pid(&self, id: &str, pid: u32) -> Result<()> {
+        let directory = self.root.join("supervisors");
+        fs::create_dir_all(directory)?;
+        fs::write(self.supervisor_pid_path(id), pid.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_supervisor_pid(&self, id: &str) -> Result<()> {
+        let path = self.supervisor_pid_path(id);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn startup_lock_path(&self) -> PathBuf {
+        self.root.join("startup.lock")
+    }
+
+    pub fn try_acquire_startup_lock(&self, pid: u32) -> Result<bool> {
+        let path = self.startup_lock_path();
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => {
+                if let Err(error) = fs::write(&path, pid.to_string()) {
+                    let _ = fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn read_startup_pid(&self) -> Result<Option<u32>> {
+        let path = self.startup_lock_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        Ok(fs::read_to_string(path)?.trim().parse::<u32>().ok())
+    }
+
+    pub fn clear_startup_lock(&self) -> Result<()> {
+        let path = self.startup_lock_path();
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_build_cache(&self) -> Result<usize> {
+        let build_dir = self.root.join("build");
+        if !build_dir.exists() {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        for entry in fs::read_dir(build_dir)? {
+            let path = entry?.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let active = path.join(".active");
+            if active.exists() {
+                let pid = fs::read_to_string(&active)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u32>().ok());
+                if pid
+                    .map(crate::runtime::Runtime::pid_running)
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+            }
+            fs::remove_dir_all(path)?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     pub fn image_key(reference: &str) -> String {

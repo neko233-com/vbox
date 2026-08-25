@@ -5,6 +5,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipWslSetup,
     [switch]$NoDockerAlias,
+    [switch]$NoAutoStart,
     [switch]$Help
 )
 
@@ -16,7 +17,7 @@ function Show-Usage {
 vbox installer
 
 Usage:
-  .\install.ps1 [-InstallDir <dir>] [-NoPathUpdate] [-SkipBuild] [-SkipWslSetup] [-NoDockerAlias]
+  .\install.ps1 [-InstallDir <dir>] [-NoPathUpdate] [-SkipBuild] [-SkipWslSetup] [-NoDockerAlias] [-NoAutoStart]
 
 Options:
   -InstallDir     Destination for vbox.exe. Default: %LOCALAPPDATA%\vbox\bin
@@ -24,6 +25,7 @@ Options:
   -SkipBuild      Reuse an existing target\release\vbox.exe.
   -SkipWslSetup   Do not request the one-time WSL2 feature installation.
   -NoDockerAlias  Do not install docker.exe as a vbox-compatible command alias.
+  -NoAutoStart    Do not register a hidden per-user startup task.
   -Help           Show this help.
 '@ | Write-Host
 }
@@ -179,7 +181,29 @@ if (-not $NoPathUpdate) {
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
         Write-Host "Added to user PATH: $InstallDir"
     }
+    if (@($env:Path -split ';' | Where-Object { $_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\') }).Count -eq 0) {
+        $env:Path = "$InstallDir;$env:Path"
+    }
 }
 
 Write-Host "Installed vbox.exe: $destination"
-Write-Host 'Open a new PowerShell window before running: vbox --help (or docker --help)'
+
+if (-not $NoAutoStart) {
+    $taskName = 'vbox-management'
+    if (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue) {
+        $action = New-ScheduledTaskAction -Execute $destination -Argument 'startup'
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable -MultipleInstances Ignore
+        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    } else {
+        $taskCommand = '"' + $destination + '" startup'
+        & schtasks.exe /Create /TN $taskName /SC ONLOGON /TR $taskCommand /RL LIMITED /F | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to register Windows startup task: $taskName"
+        }
+    }
+    Write-Host "Registered hidden Windows startup task: $taskName"
+}
+
+Write-Host 'PATH is active for this installer process and persisted for new processes.'

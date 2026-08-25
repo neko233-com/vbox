@@ -952,7 +952,10 @@ fn run_vbox_command_owned(args: &[String]) -> Value {
         Ok(path) => path,
         Err(error) => return json!({ "ok": false, "error": error.to_string() }),
     };
-    match Command::new(executable).args(args).output() {
+    let mut command = Command::new(executable);
+    command.args(args);
+    crate::runtime::configure_hidden_process(&mut command);
+    match command.output() {
         Ok(output) => json!({
             "ok": output.status.success(),
             "status": output.status.code(),
@@ -1050,7 +1053,10 @@ fn run_vbox_command(args: &[&str]) -> Value {
         Ok(path) => path,
         Err(error) => return json!({ "ok": false, "error": error.to_string() }),
     };
-    match Command::new(executable).args(args).output() {
+    let mut command = Command::new(executable);
+    command.args(args);
+    crate::runtime::configure_hidden_process(&mut command);
+    match command.output() {
         Ok(output) => json!({
             "ok": output.status.success(),
             "status": output.status.code(),

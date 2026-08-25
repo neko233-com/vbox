@@ -7,12 +7,13 @@ usage() {
 vbox installer
 
 Usage:
-  ./install.sh [--prefix DIR] [--no-path] [--skip-build]
+  ./install.sh [--prefix DIR] [--no-path] [--skip-build] [--no-autostart]
 
 Options:
   --prefix DIR  Install under DIR/bin. Default: $HOME/.local/bin
   --no-path     Do not print a PATH reminder.
   --skip-build  Reuse an existing target/release/vbox binary.
+  --no-autostart Do not install the hidden user startup service.
   -h, --help    Show this help.
 EOF
 }
@@ -27,6 +28,7 @@ else
 fi
 no_path=0
 skip_build=0
+no_autostart=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -41,6 +43,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --skip-build)
             skip_build=1
+            shift
+            ;;
+        --no-autostart)
+            no_autostart=1
             shift
             ;;
         -h|--help)
@@ -98,3 +104,58 @@ if [ "$no_path" -eq 0 ]; then
             ;;
     esac
 fi
+
+if [ "$no_path" -eq 0 ]; then
+    path_start='# >>> vbox managed PATH >>>'
+    path_end='# <<< vbox managed PATH <<<'
+    for profile in "$HOME/.profile" "$HOME/.bashrc"; do
+        touch "$profile"
+        if ! grep -Fq "$path_start" "$profile"; then
+            printf '\n%s\nexport PATH="%s:$PATH"\n%s\n' \
+                "$path_start" "$bin_dir" "$path_end" >> "$profile"
+        fi
+    done
+    case ":$PATH:" in
+        *":$bin_dir:"*) ;;
+        *) PATH="$bin_dir:$PATH"; export PATH ;;
+    esac
+fi
+
+if [ "$no_autostart" -eq 0 ]; then
+    service_dir="$HOME/.config/systemd/user"
+    service_file="$service_dir/vbox.service"
+    mkdir -p "$service_dir"
+    cat > "$service_file" <<EOF
+[Unit]
+Description=vbox local container runtime
+After=default.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$destination startup
+Environment=PATH=$bin_dir:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
+EOF
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+        systemctl --user daemon-reload
+        systemctl --user enable --now vbox.service
+        echo "Registered hidden systemd user service: vbox.service"
+    else
+        autostart_dir="$HOME/.config/autostart"
+        mkdir -p "$autostart_dir"
+        cat > "$autostart_dir/vbox.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=vbox
+Exec=$destination startup
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+        echo "Registered hidden desktop startup entry: $autostart_dir/vbox.desktop"
+    fi
+fi
+
+echo "PATH is active for this shell and persisted for new login shells."

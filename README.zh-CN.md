@@ -21,6 +21,10 @@ vbox 采用更小的功能范围和原生进程运行方式，目标是相较于
 
 ## 当前状态
 
+Windows Linux 容器 helper 使用隐藏进程标志。重启监督会退避，并在快速
+连续失败后熔断，不会无限闪烁终端。修复服务后执行 vbox start NAME
+即可手动重试。
+
 vbox 是一个面向单机本地开发的 Docker 兼容运行时。现有 Dockerfile 可以不改直接使用 `vbox build` 构建；Windows 安装脚本默认还会在同一目录安装指向 vbox 的 `docker.exe` 别名。Swarm 等多机编排平台不在范围内。
 
 使用相同 tag 重建镜像时，vbox 会把镜像 layer digest 纳入 Windows WSL2 rootfs
@@ -210,6 +214,20 @@ GitSSS 的 Docker-free 本机验证使用本 checkout：
 仓库 `github.com/neko233-com/vbox`。从 GitSSS 根目录运行
 `tools\vbox\gitsss.ps1` 可检查、拉取、安装、验证、查看日志、停止或删除
 容器。该集成不会使用 Oracle VirtualBox 或 Vagrant。
+
+## 清理和启动
+
+安装脚本默认会持久化用户 PATH、让当前安装进程立即生效，并注册隐藏的开机
+启动项。Windows 使用 vbox-management 登录任务；Linux 优先使用 user
+systemd service，否则使用不打开终端的桌面自启动项。使用 NoAutoStart 或
+no-autostart 可关闭。vbox startup 是幂等的开机入口，会启动管理服务和带
+重启策略的容器。
+
+清理不会触碰命名 volume：
+
+    vbox system prune
+    vbox system prune --force
+    vbox system prune --force --all
 
 ## 浏览器界面和本地 API
 

@@ -59,6 +59,7 @@ pub fn build_with_platform(
     let build_id = uuid::Uuid::new_v4().simple().to_string();
     let build_root = store.root().join("build").join(&build_id);
     fs::create_dir_all(&build_root)?;
+    fs::write(build_root.join(".active"), std::process::id().to_string())?;
     let result = build_stages(
         store,
         &dockerfile,
@@ -71,9 +72,8 @@ pub fn build_with_platform(
         &mut args,
         platform.as_ref(),
     );
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&build_root);
-    }
+    let _ = fs::remove_file(build_root.join(".active"));
+    let _ = fs::remove_dir_all(&build_root);
     result
 }
 

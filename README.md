@@ -21,6 +21,11 @@ gitsss validation is `C:\Users\14170\Desktop\Code\neko233-Projects\vbox`.
 
 ## Current status
 
+Windows Linux-container helpers use hidden process creation flags. Restart
+supervision backs off and trips a rapid-failure circuit breaker instead of
+flashing a terminal forever. After fixing a failed service, run vbox start NAME
+to retry it manually.
+
 vbox is an active local Docker-compatible runtime. Existing Dockerfiles can be built without edits with `vbox build`, and the Windows installer also installs a `docker.exe` alias that points to the same binary. The runtime is intentionally single-host; orchestration platforms remain outside its scope.
 
 Rebuilding a tag with changed layer contents invalidates the managed WSL2 rootfs
@@ -219,6 +224,21 @@ provider. From `C:\Users\14170\Desktop\Code\neko233-Projects\gitsss`, run
 or remove a GitSSS container. The helper identifies this provider as
 `github.com/neko233-com/vbox` and stores GitSSS data in a host directory so
 restarts do not reset the application state.
+
+## Cleanup and startup
+
+Installers persist the user PATH, activate it for the installer process, and
+register a hidden startup entry by default. Windows uses the vbox-management
+logon task. Linux uses a user systemd service when available, otherwise a
+non-terminal desktop autostart entry. Use NoAutoStart or no-autostart to opt
+out. vbox startup is the idempotent boot entry point for the management server
+and restart-policy containers.
+
+Clean disposable state without touching named volumes:
+
+    vbox system prune
+    vbox system prune --force
+    vbox system prune --force --all
 
 ## Browser UI and local API
 
