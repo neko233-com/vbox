@@ -8,6 +8,9 @@ The smaller scope and native process-based runtime are intended to reduce startu
 
 [中文文档 / Chinese documentation](README.zh-CN.md)
 
+This is the `neko233-com/vbox` repository. The local Windows checkout used for
+gitsss validation is `C:\Users\14170\Desktop\Code\neko233-Projects\vbox`.
+
 ## Why vbox?
 
 - **Lightweight:** one native binary, with the browser UI and management API started only when needed.
@@ -27,6 +30,8 @@ shares the live container rootfs without remounting device or volume paths.
 The Windows WSL2 runtime also cleans up daemonized child processes by their
 container rootfs, so services such as `svnserve -d` cannot leak a host port
 after an auto-removed container exits.
+Transient WSL service-socket disconnects during large Dockerfile builds are
+retried with exponential backoff before the build is reported as failed.
 
 ## Features
 

@@ -1,5 +1,8 @@
 # vbox
 
+这是 GitHub `neko233-com/vbox` 项目。本机 Windows 验证使用的检出路径是
+`C:\Users\14170\Desktop\Code\neko233-Projects\vbox`。
+
 **轻量级 Docker Desktop 平替，专注本地开发。**
 
 vbox 是一个基于 Rust 的单机 OCI 容器运行器和管理界面，面向希望拉取、运行容器，却不想安装完整桌面容器套件的开发者：更少的附加功能、没有广告、没有账号流程，也不需要常驻的桌面应用。

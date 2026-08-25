@@ -1186,7 +1186,8 @@ fn wsl_output(distro: &str, args: &[&str]) -> Result<Output> {
 
 #[cfg(windows)]
 fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
-    const MAX_ATTEMPTS: usize = 3;
+    // WSL can briefly lose the service socket while a large build is under load.
+    const MAX_ATTEMPTS: usize = 6;
     for attempt in 0..MAX_ATTEMPTS {
         let mut child = Command::new("wsl.exe")
             .args(["-d", distro, "--user", "root", "--", "sh", "-s"])
@@ -1205,7 +1206,8 @@ fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
             return Ok(());
         }
         if attempt + 1 < MAX_ATTEMPTS && is_transient_wsl_service_error(&output.stderr) {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            let delay = 2_u64 << attempt.min(4);
+            std::thread::sleep(std::time::Duration::from_secs(delay));
             continue;
         }
         bail!(
