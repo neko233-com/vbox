@@ -998,17 +998,24 @@ fn stop_wsl_process(record: &ContainerRecord) {
     let Ok(distro) = wsl_distro() else { return };
     let pid_file = format!("/var/lib/vbox/containers/{}/pid", record.id);
     let legacy_pid_file = format!("/var/lib/vbox/containers/{}/rootfs/run/vbox.pid", record.id);
-    let script = format!(
-        "kill_tree() {{ local signal=$1 target=$2 child; children=$(pgrep -P \"$target\" 2>/dev/null || true); for child in $children; do kill_tree \"$signal\" \"$child\"; done; kill -$signal \"$target\" 2>/dev/null || true; }}; pid_file={0}; [ -s \"$pid_file\" ] || pid_file={1}; if [ -s \"$pid_file\" ]; then pid=$(cat \"$pid_file\"); case \"$pid\" in ''|*[!0-9]*) ;; *) kill_tree TERM \"$pid\"; sleep 1; kill_tree KILL \"$pid\" ;; esac; rm -f -- \"$pid_file\"; fi",
-        sh_quote(&pid_file),
-        sh_quote(&legacy_pid_file),
-    );
+    let script = wsl_process_cleanup_script(&record.id, &pid_file, &legacy_pid_file);
     if let Err(error) = run_wsl_script(&distro, &script) {
         eprintln!(
             "warning: failed to stop WSL2 container {}: {error:#}",
             record.id
         );
     }
+}
+
+#[cfg(windows)]
+fn wsl_process_cleanup_script(container_id: &str, pid_file: &str, legacy_pid_file: &str) -> String {
+    let container_dir = format!("/var/lib/vbox/containers/{container_id}");
+    format!(
+        "kill_tree() {{ local signal=$1 target=$2 child; children=$(pgrep -P \"$target\" 2>/dev/null || true); for child in $children; do kill_tree \"$signal\" \"$child\"; done; kill -$signal \"$target\" 2>/dev/null || true; }}; kill_by_cwd() {{ local signal=$1 proc pid cwd; for proc in /proc/[0-9]*; do pid=${{proc#/proc/}}; [ \"$pid\" = \"$$\" ] && continue; cwd=$(readlink \"$proc/cwd\" 2>/dev/null || true); case \"$cwd\" in {dir}|{dir}/*|{dir}*' (deleted)') kill_tree \"$signal\" \"$pid\" ;; esac; done; }}; pid_file={pid}; [ -s \"$pid_file\" ] || pid_file={legacy}; if [ -s \"$pid_file\" ]; then pid=$(cat \"$pid_file\"); case \"$pid\" in ''|*[!0-9]*) ;; *) kill_tree TERM \"$pid\"; esac; fi; kill_by_cwd TERM; sleep 1; if [ -s \"$pid_file\" ]; then pid=$(cat \"$pid_file\"); case \"$pid\" in ''|*[!0-9]*) ;; *) kill_tree KILL \"$pid\"; esac; fi; kill_by_cwd KILL; rm -f -- \"$pid_file\"",
+        dir = sh_quote(&container_dir),
+        pid = sh_quote(pid_file),
+        legacy = sh_quote(legacy_pid_file),
+    )
 }
 
 #[cfg(windows)]
@@ -1179,20 +1186,28 @@ fn wsl_output(distro: &str, args: &[&str]) -> Result<Output> {
 
 #[cfg(windows)]
 fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
-    let mut child = Command::new("wsl.exe")
-        .args(["-d", distro, "--user", "root", "--", "sh", "-s"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting WSL2 script in {distro}"))?;
-    child
-        .stdin
-        .take()
-        .context("opening WSL2 script stdin")?
-        .write_all(script.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut child = Command::new("wsl.exe")
+            .args(["-d", distro, "--user", "root", "--", "sh", "-s"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting WSL2 script in {distro}"))?;
+        child
+            .stdin
+            .take()
+            .context("opening WSL2 script stdin")?
+            .write_all(script.as_bytes())?;
+        let output = child.wait_with_output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        if attempt + 1 < MAX_ATTEMPTS && is_transient_wsl_service_error(&output.stderr) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        }
         bail!(
             "WSL2 rootfs setup failed: {}{}",
             decode_wsl_output(&output.stderr).trim(),
@@ -1203,7 +1218,13 @@ fn run_wsl_script(distro: &str, script: &str) -> Result<()> {
             }
         );
     }
-    Ok(())
+    unreachable!("the WSL2 script retry loop always returns or fails")
+}
+
+#[cfg(windows)]
+fn is_transient_wsl_service_error(stderr: &[u8]) -> bool {
+    let message = decode_wsl_output(stderr);
+    message.contains("Wsl/Service/0x8007274c")
 }
 
 #[cfg(windows)]
@@ -1323,6 +1344,31 @@ mod tests {
     #[test]
     fn accepts_ready_wsl_status() {
         assert!(super::wsl_status_is_ready(true, "Default Version: 2"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_script_catches_daemonized_processes() {
+        let script = super::wsl_process_cleanup_script(
+            "container-id",
+            "/var/lib/vbox/containers/container-id/pid",
+            "/var/lib/vbox/containers/container-id/rootfs/run/vbox.pid",
+        );
+        assert!(script.contains("kill_by_cwd"));
+        assert!(script.contains("/var/lib/vbox/containers/container-id"));
+        assert!(script.contains("(deleted)"));
+        assert!(script.contains("kill_by_cwd KILL"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retries_only_transient_wsl_service_disconnects() {
+        assert!(super::is_transient_wsl_service_error(
+            b"Wsl/Service/0x8007274c"
+        ));
+        assert!(!super::is_transient_wsl_service_error(
+            b"command exited with status 1"
+        ));
     }
 
     #[cfg(windows)]

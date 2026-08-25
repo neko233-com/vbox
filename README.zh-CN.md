@@ -23,6 +23,8 @@ vbox 是一个面向单机本地开发的 Docker 兼容运行时。现有 Docker
 使用相同 tag 重建镜像时，vbox 会把镜像 layer digest 纳入 Windows WSL2 rootfs
 缓存键；重新创建容器会使用新的文件系统，不会复用旧 tag 的过期展开目录。
 `vbox exec` 会直接共享运行中容器的 rootfs，不会重复挂载设备或 volume 路径。
+Windows WSL2 runtime 还会按容器 rootfs 清理脱离主进程的 daemon 子进程，
+因此 `svnserve -d` 这类服务不会在 auto-remove 容器退出后继续占用主机端口。
 
 ## 功能
 

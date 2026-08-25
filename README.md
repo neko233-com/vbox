@@ -24,6 +24,9 @@ Rebuilding a tag with changed layer contents invalidates the managed WSL2 rootfs
 cache using the image's layer digests, so a container recreated from the same tag
 uses the new filesystem instead of a stale extracted rootfs. `vbox exec` also
 shares the live container rootfs without remounting device or volume paths.
+The Windows WSL2 runtime also cleans up daemonized child processes by their
+container rootfs, so services such as `svnserve -d` cannot leak a host port
+after an auto-removed container exits.
 
 ## Features
 
